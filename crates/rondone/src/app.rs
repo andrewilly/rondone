@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rondone_core::settings::DEFAULT_HOME;
 use rondone_core::{
     display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, Bookmarks,
-    History, SearchEngine, Session, Settings,
+    History, SearchEngine, Session, Settings, WindowState,
 };
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -232,11 +232,8 @@ pub fn run(cli: &Cli) -> u8 {
     };
     let session_path = config_dir.join("session.json");
     let restore_session = cli.url.is_none() && !smoke;
-    let session = if restore_session {
-        Session::load(&session_path)
-    } else {
-        Session::default()
-    };
+    // Always loaded: the window geometry is restored even when tabs are not.
+    let session = Session::load(&session_path);
     let downloads_dir = rondone_core::downloads_dir();
     if let Err(err) = std::fs::create_dir_all(&downloads_dir) {
         eprintln!(
@@ -419,12 +416,25 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let (width, height) = match self.session.window {
+            Some(state) => (state.width as f64, state.height as f64),
+            None => (DEFAULT_WIDTH, DEFAULT_HEIGHT),
+        };
         let attributes = Window::default_attributes()
             .with_title("Rondone")
-            .with_inner_size(winit::dpi::LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            .with_inner_size(winit::dpi::LogicalSize::new(width, height))
             .with_min_inner_size(winit::dpi::LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let window = Arc::new(event_loop.create_window(attributes)?);
         window.set_window_icon(icon::window_icon());
+        if let Some(state) = self.session.window {
+            if state.maximized {
+                window.set_maximized(true);
+            }
+            self.log(format_args!(
+                "window geometry restored: {}x{} maximized={}",
+                state.width, state.height, state.maximized
+            ));
+        }
 
         let (chrome_bounds, _) = layout_bounds(window.inner_size(), window.scale_factor());
 
@@ -875,8 +885,25 @@ impl App {
         }
     }
 
-    /// Persist the URLs of the open tabs so the next launch can restore them.
-    /// Only written when the visible tab set actually changed.
+    /// Current window geometry in logical pixels, clamped to sane bounds.
+    fn current_window_state(&self) -> Option<WindowState> {
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let size = window.inner_size();
+        let width = (size.width as f64 / scale).round().max(1.0) as u32;
+        let height = (size.height as f64 / scale).round().max(1.0) as u32;
+        Some(
+            WindowState {
+                width,
+                height,
+                maximized: window.is_maximized(),
+            }
+            .sanitized(),
+        )
+    }
+
+    /// Persist the URLs of the open tabs and the window geometry so the next
+    /// launch can restore them. Only written when something actually changed.
     fn save_session(&mut self) {
         if !self.persist {
             return;
@@ -886,7 +913,8 @@ impl App {
             .iter()
             .map(|tab| tab.pending_url.clone().unwrap_or_else(|| tab.url.clone()))
             .collect();
-        let session = Session::from_tabs(urls.iter().map(String::as_str));
+        let mut session = Session::from_tabs(urls.iter().map(String::as_str));
+        session.window = self.current_window_state();
         if session == self.session {
             return;
         }

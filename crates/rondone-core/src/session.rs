@@ -10,10 +10,37 @@ use serde::{Deserialize, Serialize};
 /// Upper bound on restored tabs: keeps startup and memory predictable.
 pub const MAX_RESTORED_TABS: usize = 16;
 
+pub const MIN_WINDOW_WIDTH: u32 = 320;
+pub const MIN_WINDOW_HEIGHT: u32 = 240;
+pub const MAX_WINDOW_SIDE: u32 = 10_000;
+
+/// Restorable window geometry, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowState {
+    /// Clamp bogus values (0, tiny, absurd) into a usable range.
+    pub fn sanitized(self) -> Self {
+        Self {
+            width: self.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIDE),
+            height: self.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIDE),
+            maximized: self.maximized,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
     pub tabs: Vec<String>,
+    /// Last window size, restored even when the tabs are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowState>,
 }
 
 impl Session {
@@ -34,7 +61,7 @@ impl Session {
             .take(MAX_RESTORED_TABS)
             .map(|url| url.to_string())
             .collect();
-        Session { tabs }
+        Session { tabs, window: None }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -49,6 +76,7 @@ impl Session {
     fn sanitized(mut self) -> Self {
         self.tabs.retain(|url| is_restorable(url));
         self.tabs.truncate(MAX_RESTORED_TABS);
+        self.window = self.window.map(WindowState::sanitized);
         self
     }
 }
@@ -125,5 +153,45 @@ mod tests {
         let path = temp_file("missing.json");
         let _ = fs::remove_file(&path);
         assert!(Session::load(&path).is_empty());
+    }
+
+    #[test]
+    fn window_state_round_trips() {
+        let dir = temp_file("window");
+        let path = dir.join("session.json");
+        let mut session = Session::from_tabs(["https://a.example"]);
+        session.window = Some(WindowState {
+            width: 1280,
+            height: 720,
+            maximized: true,
+        });
+        session.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"window\":{\"width\":1280,\"height\":720,\"maximized\":true}"));
+        assert_eq!(Session::load(&path), session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_field_is_omitted_when_absent() {
+        let session = Session::from_tabs(["https://a.example"]);
+        let raw = serde_json::to_string(&session).unwrap();
+        assert_eq!(raw, r#"{"tabs":["https://a.example"]}"#);
+    }
+
+    #[test]
+    fn window_state_is_clamped_on_load() {
+        let path = temp_file("window-clamp.json");
+        fs::write(&path, r#"{"tabs":[],"window":{"width":0,"height":999999}}"#).unwrap();
+        let loaded = Session::load(&path);
+        assert_eq!(
+            loaded.window,
+            Some(WindowState {
+                width: MIN_WINDOW_WIDTH,
+                height: MAX_WINDOW_SIDE,
+                maximized: false,
+            })
+        );
+        let _ = fs::remove_file(&path);
     }
 }
