@@ -2,3 +2,5 @@
 /dist
 .DS_Store
 .codewhale/
+# agent state file: local only, never pushed
+DEVELOPMENT_STATE.md
