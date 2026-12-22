@@ -38,12 +38,9 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json =
             serde_json::to_string_pretty(self).map_err(|err| io::Error::other(err.to_string()))?;
-        fs::write(path, format!("{json}\n"))
+        crate::fsutil::write_atomic(path, &format!("{json}\n"))
     }
 }
 

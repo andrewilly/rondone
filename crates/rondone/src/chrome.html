@@ -402,8 +402,13 @@
 
   window.addEventListener('keydown', function (event) {
     var mod = event.metaKey || event.ctrlKey;
+    var key = (event.key || '').toLowerCase();
+    if (key === 'f11' || (mod && event.altKey && key === 'f')) {
+      event.preventDefault();
+      send({ action: 'toggle_fullscreen' });
+      return;
+    }
     if (mod && !event.altKey) {
-      var key = (event.key || '').toLowerCase();
       if (key === 'l') { event.preventDefault(); window.__rondone.focusAddress(); return; }
       if (key === 'r') { event.preventDefault(); send({ action: 'reload' }); return; }
       if (key === 't') { event.preventDefault(); send({ action: 'new_tab' }); return; }

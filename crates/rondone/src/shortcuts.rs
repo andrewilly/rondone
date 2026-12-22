@@ -41,7 +41,9 @@ pub const CONTENT_INIT_JS: &str = r#"
     var mod = e.metaKey || e.ctrlKey;
     var key = (e.key || '').toLowerCase();
     var action = null;
-    if (mod && !e.altKey) {
+    if (key === 'f11' || (mod && e.altKey && key === 'f')) {
+      action = 'toggle_fullscreen';
+    } else if (mod && !e.altKey) {
       if (key === 'l') { action = 'focus_address'; }
       else if (key === 'r') { action = 'reload'; }
       else if (key === 't') { action = 'new_tab'; }

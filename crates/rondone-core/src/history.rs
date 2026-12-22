@@ -50,12 +50,9 @@ impl History {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string(&self.entries)
             .map_err(|err| io::Error::other(err.to_string()))?;
-        fs::write(path, json)
+        crate::fsutil::write_atomic(path, &json)
     }
 
     /// Record a visit. Non-web URLs are ignored, repeated visits move the entry

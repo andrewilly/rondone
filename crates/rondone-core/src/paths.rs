@@ -34,6 +34,27 @@ pub fn config_dir_from(get: impl Fn(&str) -> Option<String>) -> PathBuf {
     }
 }
 
+/// Directory where Rondone saves downloaded files.
+///
+/// - macOS / Linux: `~/Downloads`
+/// - Windows: `%USERPROFILE%\Downloads`
+pub fn downloads_dir() -> PathBuf {
+    downloads_dir_from(|key| std::env::var(key).ok())
+}
+
+/// Pure implementation of [`downloads_dir`].
+pub fn downloads_dir_from(get: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if cfg!(windows) {
+        non_empty(get("USERPROFILE"))
+            .or_else(|| non_empty(get("HOME")))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Downloads")
+    } else {
+        home(&get).join("Downloads")
+    }
+}
+
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.is_empty())
 }
@@ -100,5 +121,16 @@ mod tests {
     fn missing_environment_never_panics() {
         let dir = config_dir_from(env(&[]));
         assert!(dir.ends_with("rondone"));
+    }
+
+    #[test]
+    fn downloads_dir_lives_in_the_home_directory() {
+        if cfg!(windows) {
+            let dir = downloads_dir_from(env(&[("USERPROFILE", "C:\\Users\\ada")]));
+            assert_eq!(dir, PathBuf::from("C:\\Users\\ada").join("Downloads"));
+        } else {
+            let dir = downloads_dir_from(env(&[("HOME", "/home/ada")]));
+            assert_eq!(dir, PathBuf::from("/home/ada/Downloads"));
+        }
     }
 }

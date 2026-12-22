@@ -7,13 +7,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rondone_core::settings::DEFAULT_HOME;
-use rondone_core::{display_label, resolve_input, History, SearchEngine, Settings};
+use rondone_core::{
+    display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, History,
+    SearchEngine, Session, Settings,
+};
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{Rect, WebView, WebViewBuilder};
 
@@ -79,13 +82,14 @@ impl SettingsPayload {
 
 /// Actions a web page is allowed to trigger (keyboard shortcuts and
 /// `target="_blank"`). Anything else is ignored.
-const CONTENT_ACTIONS: [&str; 6] = [
+const CONTENT_ACTIONS: [&str; 7] = [
     "focus_address",
     "reload",
     "back",
     "forward",
     "close_tab",
     "new_tab",
+    "toggle_fullscreen",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,14 +119,31 @@ struct ChromeView {
 pub enum UserEvent {
     ChromeIpc(String),
     OverlayIpc(String),
-    ContentIpc { tab: TabId, raw: String },
-    TitleChanged { tab: TabId, title: String },
-    LoadStarted { tab: TabId, url: String },
-    LoadFinished { tab: TabId, url: String },
+    ContentIpc {
+        tab: TabId,
+        raw: String,
+    },
+    TitleChanged {
+        tab: TabId,
+        title: String,
+    },
+    LoadStarted {
+        tab: TabId,
+        url: String,
+    },
+    LoadFinished {
+        tab: TabId,
+        url: String,
+    },
     SmokeTick,
     SmokeChromeProbe(String),
     SmokeContentProbe(String),
     SmokeTimeout,
+    DownloadFinished {
+        url: String,
+        path: Option<PathBuf>,
+        ok: bool,
+    },
 }
 
 struct Tab {
@@ -133,6 +154,8 @@ struct Tab {
     loading: bool,
     can_back: bool,
     can_forward: bool,
+    /// URL restored from the last session, loaded the first time the tab is shown.
+    pending_url: Option<String>,
 }
 
 impl Tab {
@@ -152,8 +175,12 @@ pub struct App {
     settings_path: PathBuf,
     history: History,
     history_path: PathBuf,
+    session: Session,
+    session_path: PathBuf,
+    restore_session: bool,
     persist: bool,
     initial_url: String,
+    downloads_dir: PathBuf,
     content_token: String,
     smoke: Option<Smoke>,
     exit_code: u8,
@@ -183,6 +210,21 @@ pub fn run(cli: &Cli) -> u8 {
     } else {
         History::load(&history_path, rondone_core::history::DEFAULT_LIMIT)
     };
+
+    let session_path = config_dir.join("session.json");
+    let restore_session = cli.url.is_none() && !smoke;
+    let session = if restore_session {
+        Session::load(&session_path)
+    } else {
+        Session::default()
+    };
+    let downloads_dir = rondone_core::downloads_dir();
+    if let Err(err) = std::fs::create_dir_all(&downloads_dir) {
+        eprintln!(
+            "rondone: cannot create downloads directory {}: {err}",
+            downloads_dir.display()
+        );
+    }
 
     let requested = cli.url.clone().unwrap_or_else(|| settings.home_url.clone());
     let initial_url = resolve_input(&requested, settings.search_engine)
@@ -219,8 +261,12 @@ pub fn run(cli: &Cli) -> u8 {
         settings_path,
         history,
         history_path,
+        session,
+        session_path,
+        restore_session,
         persist: !smoke,
         initial_url,
+        downloads_dir,
         content_token: session_token(),
         smoke: smoke_run,
         exit_code: 0,
@@ -373,34 +419,49 @@ impl App {
         self.window = Some(window);
         self.chrome = Some(chrome);
 
-        let initial_url = self.initial_url.clone();
-        self.create_tab(&initial_url, true)?;
+        if self.restore_session && !self.session.tabs.is_empty() {
+            let restored = self.session.tabs.clone();
+            self.create_tab(&restored[0], true)?;
+            for url in restored.iter().skip(1) {
+                if let Err(err) = self.create_lazy_tab(url) {
+                    eprintln!("rondone: cannot restore tab {url}: {err}");
+                }
+            }
+            self.log(format_args!(
+                "restored {} tab(s) from session",
+                restored.len()
+            ));
+        } else {
+            let initial_url = self.initial_url.clone();
+            self.create_tab(&initial_url, true)?;
+        }
         self.arm_loading_deadline();
 
-        self.log(format_args!("ui ready, initial url={initial_url}"));
+        self.log(format_args!("ui ready"));
         Ok(())
     }
 
-    fn create_tab(
-        &mut self,
-        url: &str,
-        activate: bool,
-    ) -> Result<TabId, Box<dyn std::error::Error>> {
+    fn build_webview(
+        &self,
+        start_url: Option<&str>,
+        visible: bool,
+        id: TabId,
+    ) -> Result<WebView, Box<dyn std::error::Error>> {
         let window = self
             .window
             .clone()
             .ok_or("cannot create a tab before the window")?;
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
         let (_, content_bounds) = layout_bounds(window.inner_size(), window.scale_factor());
 
         let ipc_proxy = self.proxy.clone();
         let title_proxy = self.proxy.clone();
         let load_proxy = self.proxy.clone();
-        let webview = WebViewBuilder::new()
-            .with_url(url)
+        let downloads_proxy = self.proxy.clone();
+        let downloads_dir = self.downloads_dir.clone();
+
+        let mut builder = WebViewBuilder::new()
             .with_bounds(content_bounds)
-            .with_visible(activate)
+            .with_visible(visible)
             .with_initialization_script(content_init_script(&self.content_token))
             .with_ipc_handler(move |request| {
                 let _ = ipc_proxy.send_event(UserEvent::ContentIpc {
@@ -418,8 +479,38 @@ impl App {
                 };
                 let _ = load_proxy.send_event(event);
             })
-            .build_as_child(window.as_ref())?;
+            // Downloads are saved to the user's Downloads folder without a
+            // prompt; the file name comes from the engine or the URL and is
+            // sanitised so it can never leave that directory.
+            .with_download_started_handler(move |url, destination| {
+                let suggested = destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| file_name_from_url(&url));
+                let name = sanitize_filename(&suggested);
+                let target = unique_path(&downloads_dir, &name, |path| path.exists());
+                *destination = target;
+                true
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                let _ = downloads_proxy.send_event(UserEvent::DownloadFinished { url, path, ok });
+            });
 
+        if let Some(url) = start_url {
+            builder = builder.with_url(url);
+        }
+        Ok(builder.build_as_child(window.as_ref())?)
+    }
+
+    fn create_tab(
+        &mut self,
+        url: &str,
+        activate: bool,
+    ) -> Result<TabId, Box<dyn std::error::Error>> {
+        let id = self.next_tab_id;
+        let webview = self.build_webview(Some(url), activate, id)?;
+        self.next_tab_id += 1;
         self.tabs.push(Tab {
             id,
             webview,
@@ -428,12 +519,35 @@ impl App {
             loading: true,
             can_back: false,
             can_forward: false,
+            pending_url: None,
         });
         self.log(format_args!("tab {id} created url={url}"));
 
         if activate {
             self.activate(id);
         }
+        self.save_session();
+        Ok(id)
+    }
+
+    /// Create a hidden, empty tab that loads `url` only the first time it is
+    /// shown: restored tabs cost no page load and no network until picked.
+    fn create_lazy_tab(&mut self, url: &str) -> Result<TabId, Box<dyn std::error::Error>> {
+        let id = self.next_tab_id;
+        let webview = self.build_webview(None, false, id)?;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            webview,
+            url: url.to_string(),
+            title: String::new(),
+            loading: false,
+            can_back: false,
+            can_forward: false,
+            pending_url: Some(url.to_string()),
+        });
+        self.log(format_args!("tab {id} restored lazily url={url}"));
+        self.save_session();
         Ok(id)
     }
 
@@ -445,7 +559,16 @@ impl App {
             let _ = tab.webview.set_visible(i == index);
         }
         self.active = Some(id);
-        self.hide_overlay();
+        self.discard_overlay();
+        let pending = self.tabs[index].pending_url.take();
+        if let Some(url) = pending {
+            self.tabs[index].url = url.clone();
+            self.tabs[index].loading = true;
+            if let Err(err) = self.tabs[index].webview.load_url(&url) {
+                eprintln!("rondone: cannot load {url}: {err}");
+            }
+            self.arm_loading_deadline();
+        }
         self.focus_content();
         self.apply_window_title();
         self.push_state();
@@ -459,6 +582,7 @@ impl App {
         // Dropping the webview removes it from the window.
         self.tabs.remove(index);
         self.log(format_args!("tab {id} closed"));
+        self.save_session();
         if self.tabs.is_empty() {
             event_loop.exit();
             return;
@@ -597,6 +721,7 @@ impl App {
         let overlay = WebViewBuilder::new()
             .with_html(SETTINGS_HTML)
             .with_bounds(content_bounds)
+            .with_visible(false)
             .with_ipc_handler(move |request| {
                 let _ = proxy.send_event(UserEvent::OverlayIpc(request.body().clone()));
             })
@@ -622,19 +747,17 @@ impl App {
         self.log(format_args!("settings opened"));
     }
 
-    fn hide_overlay(&mut self) {
-        if !self.overlay_open {
-            return;
-        }
+    /// Drop the overlay webview entirely when it is no longer needed: keeping
+    /// it alive would hold a whole web process in memory for a panel that is
+    /// rarely open.
+    fn discard_overlay(&mut self) {
+        self.overlay = None;
         self.overlay_open = false;
-        if let Some(overlay) = &self.overlay {
-            let _ = overlay.set_visible(false);
-        }
     }
 
     fn close_overlay(&mut self) {
         if self.overlay_open {
-            self.hide_overlay();
+            self.discard_overlay();
             self.focus_content();
             self.log(format_args!("settings closed"));
         }
@@ -662,6 +785,36 @@ impl App {
             eprintln!("rondone: cannot save settings: {err}");
         }
         self.log(format_args!("settings saved: {:?}", self.settings));
+    }
+
+    fn toggle_fullscreen(&self) {
+        let Some(window) = &self.window else { return };
+        if window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+        } else {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+    }
+
+    /// Persist the URLs of the open tabs so the next launch can restore them.
+    /// Only written when the visible tab set actually changed.
+    fn save_session(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.pending_url.clone().unwrap_or_else(|| tab.url.clone()))
+            .collect();
+        let session = Session::from_tabs(urls.iter().map(String::as_str));
+        if session == self.session {
+            return;
+        }
+        if let Err(err) = session.save(&self.session_path) {
+            eprintln!("rondone: cannot save session: {err}");
+        }
+        self.session = session;
     }
 
     fn handle_chrome_ipc(&mut self, event_loop: &ActiveEventLoop, raw: &str) {
@@ -724,6 +877,7 @@ impl App {
             }
             "focus_address" => self.focus_address(),
             "open_settings" => self.open_settings(),
+            "toggle_fullscreen" => self.toggle_fullscreen(),
             _ => {}
         }
     }
@@ -777,6 +931,7 @@ impl App {
                 };
                 self.new_tab(url);
             }
+            "toggle_fullscreen" => self.toggle_fullscreen(),
             _ => {}
         }
     }
@@ -933,7 +1088,10 @@ impl ApplicationHandler<UserEvent> for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.save_session();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => self.relayout(size),
             _ => {}
         }
@@ -979,6 +1137,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(index) = self.tab_index(tab) else {
                     return;
                 };
+                if self.tabs[index].pending_url.is_some() {
+                    return;
+                }
                 self.tabs[index].title = title.clone();
                 if self.active == Some(tab) {
                     self.log(format_args!("title={title}"));
@@ -994,6 +1155,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(index) = self.tab_index(tab) else {
                     return;
                 };
+                if self.tabs[index].pending_url.is_some() && url == "about:blank" {
+                    return;
+                }
                 self.tabs[index].loading = true;
                 self.tabs[index].url = url;
                 self.tabs[index].title.clear();
@@ -1002,11 +1166,15 @@ impl ApplicationHandler<UserEvent> for App {
                     self.apply_window_title();
                 }
                 self.push_state();
+                self.save_session();
             }
             UserEvent::LoadFinished { tab, url } => {
                 self.log(format_args!("load finished tab={tab} url={url}"));
                 self.loading_deadline = None;
                 if let Some(index) = self.tab_index(tab) {
+                    if self.tabs[index].pending_url.is_some() && url == "about:blank" {
+                        return;
+                    }
                     self.tabs[index].loading = false;
                     self.refresh_navigation_state(index);
                     self.push_state();
@@ -1042,6 +1210,19 @@ impl ApplicationHandler<UserEvent> for App {
                     None => smoke::Action::None,
                 };
                 self.dispatch_smoke(event_loop, action);
+            }
+            UserEvent::DownloadFinished { url, path, ok } => {
+                if ok {
+                    match &path {
+                        Some(path) => self.log(format_args!(
+                            "download finished: {url} -> {}",
+                            path.display()
+                        )),
+                        None => self.log(format_args!("download finished: {url}")),
+                    }
+                } else {
+                    eprintln!("rondone: download failed: {url}");
+                }
             }
             UserEvent::SmokeTimeout => {
                 let outcome = self.smoke.as_mut().and_then(|smoke| smoke.on_timeout());
