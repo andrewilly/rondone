@@ -4,7 +4,7 @@
 
 Rondone is a native desktop browser written in Rust. It renders pages with the
 web engine already shipped by the operating system — WebKit on macOS, WebView2
-on Windows, WebKitGTK on Linux — so the entire browser is a **~825 KB** binary
+on Windows, WebKitGTK on Linux — so the entire browser is a **~860 KB** binary
 with no bundled engine to download or update.
 
 > Named after the *rondone* (the common swift), the fastest bird in level
@@ -12,7 +12,7 @@ with no bundled engine to download or update.
 
 ## Status
 
-Version 0.3.0:
+Version 0.4.0:
 
 - Minimal, theme-aware browser chrome (light/dark follows the system)
 - Tabs: tab strip with new / select / close, per-tab history navigation state;
@@ -25,8 +25,13 @@ Version 0.3.0:
 - Back / Forward / Reload / Home, Fullscreen (`F11` / `Ctrl+Cmd+F`)
 - Downloads saved automatically to `~/Downloads` with sanitised, collision-free
   names
-- Settings overlay (search engine, home page) saved to `settings.json`; the
-  overlay webview is dropped when closed to free its memory
+- Bookmarks: star toggle in the toolbar (`Cmd/Ctrl + D`) and a bookmarks panel
+  to open or remove entries, saved to `bookmarks.json`
+- Settings panel (search engine, home page) saved to `settings.json`; both
+  panels share one lazily created overlay webview that is dropped when closed
+- App icon rendered by `scripts/make-icon.py` (no binary assets): embedded as
+  raw RGBA for the Windows/X11 window icon and turned into `AppIcon.icns` for
+  the macOS bundle
 - Keyboard shortcuts that work while a page has focus
 - Browsing history persisted as JSON; all state files are written atomically
 - Hardened IPC bridge: pages cannot drive the browser through `window.ipc`
@@ -36,8 +41,8 @@ Version 0.3.0:
 
 | Metric | Value |
 |---|---|
-| Release binary (macOS x86_64, LTO + strip) | 825 KB |
-| Universal `.app` bundle (x86_64 + arm64) | 1.6 MB |
+| Release binary (macOS x86_64, LTO + strip) | 857 KB |
+| Universal `.app` bundle (x86_64 + arm64, with icon) | 1.8 MB |
 | Clean build from scratch (4 cores) | ~3 min |
 
 ## Keyboard shortcuts
@@ -46,6 +51,7 @@ Version 0.3.0:
 |---|---|
 | `Cmd/Ctrl + L` | Focus the address bar |
 | `Cmd/Ctrl + R` | Reload |
+| `Cmd/Ctrl + D` | Bookmark / unbookmark the current page |
 | `Cmd/Ctrl + T` | New tab |
 | `Cmd/Ctrl + W` | Close the active tab (closes the window on the last tab) |
 | `Cmd/Ctrl + [` / `Alt + ←` | Back |
@@ -107,6 +113,7 @@ bookkeeping failure.
 | `settings.json` | macOS `~/Library/Application Support/rondone/` · Windows `%APPDATA%\rondone\` · Linux `$XDG_CONFIG_HOME/rondone/` (or `~/.config/rondone/`) |
 | `history.json` | same directory |
 | `session.json` | same directory — URLs of the open tabs (max 16), restored on the next launch |
+| `bookmarks.json` | same directory — bookmarks (max 500), toggled with the star or `Cmd/Ctrl + D` |
 
 `settings.json` is written by the settings overlay (sliders button in the
 toolbar):
@@ -133,7 +140,9 @@ crates/
                     app.rs      winit event loop, tabs, chrome, overlay, IPC
                     smoke.rs    pure state machine driving the --smoke run
                     chrome.html     tab strip + toolbar (72 px total)
-                    settings.html   settings overlay
+                    settings.html   settings panel
+                    bookmarks.html  bookmarks panel
+                    icon.rs         embedded window icon (raw RGBA)
                     shortcuts.rs    script injected into pages (token)
 scripts/
   package-macos.sh
@@ -160,15 +169,22 @@ Design notes:
   from a sanitised file name (`sanitize_filename` drops path separators and
   control characters, `unique_path` adds ` (n)` on collisions). Both helpers are
   pure and unit tested.
-- `settings.json`, `history.json` and `session.json` are written through a
-  temporary file plus rename (`fsutil::write_atomic`), so a crash cannot leave a
-  truncated file behind.
+- `settings.json`, `history.json`, `session.json` and `bookmarks.json` are
+  written through a temporary file plus rename (`fsutil::write_atomic`), so a
+  crash cannot leave a truncated file behind.
+- The bookmarks panel receives the list as JSON and builds rows with
+  `textContent` only (page titles cannot inject markup). Bookmark toggling is
+  pure logic in `rondone-core::bookmarks` (dedupe, http/https only, cap 500).
+- `scripts/make-icon.py` draws the icon with signed distance fields and writes
+  either raw RGBA (embedded with `include_bytes!`) or PNG files for the macOS
+  iconset; `scripts/package-macos.sh` builds `AppIcon.icns` with `iconutil`.
 
 ## Known limitations
 
 - One window; no tab reordering or tab dragging
 - Downloads have no list/progress UI: files land in `~/Downloads` silently
-- No bookmarks UI or autofill
+- Bookmarks panel only opens/removes entries (no search, rename or folders)
+- No autofill or password manager
 - On Linux only X11/XWayland is supported (wry child webviews)
 - On Windows the release binary opens a console window (GUI subsystem switch is
   planned with the installer)
