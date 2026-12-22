@@ -54,8 +54,46 @@ with no bundled engine to download, patch or update.
 | Release binary, macOS x86_64 (LTO + strip) | 996 KB |
 | Intel-only `.app` bundle | 1.1 MB (zip: 570 KB) |
 | Universal `.app` bundle (x86_64 + arm64) | 2.1 MB (zip: 1.0 MB) |
-| Unit tests | 80 (56 core + 24 shell) |
+| Unit tests | 101 (69 core + 32 shell) |
 | Clean build from scratch (4 cores) | ~3 minutes |
+
+### Compared with Safari and Firefox
+
+Measured on an Intel MacBook Pro (Core i5-3210M, 4 cores, 16 GB, macOS 26.7.4)
+with local HTTP pages only: `blank` (empty page) and `page` (169 KB of HTML:
+900 paragraphs, a 300-row table, 3 images). Values 15 s after launch, summing
+resident memory of the main process plus web-content and network helper
+processes (attribute by diffing `ps` snapshots taken before/after launch).
+Chrome was not installed on the test machine.
+
+| Browser | Version | Processes | RSS blank | RSS page | CPU first 15 s | Launch to page load |
+|---|---|---|---|---|---|---|
+| **Rondone** | 0.7.2 | **4** | **220 MB** | **230 MB** | **4.3 s** | **~3.1 s** |
+| Safari | 27.3 | 12 | 627 MB | 667 MB | 22.2 s | ~9.5 s |
+| Firefox | 160 | 11 | 1810 MB | 2046 MB | 24.3 s | not measured |
+
+| Install size | |
+|---|---|
+| Rondone, universal `.app` (Intel-only) | **2.1 MB** (1.1 MB) |
+| Safari app bundle (WebKit lives in the system shared cache) | 29 MB |
+| Firefox | 526 MB |
+
+How to read these numbers:
+
+- Rondone renders with the same system WebKit as Safari — the engine is the one
+  already in the OS — so Rondone only adds its shell (~82 MB), its HTML chrome
+  (~50 MB), the page content process (~50 MB) and the network process (~37 MB):
+  about **one third of Safari's resident memory** and **one fifth of Firefox's**
+  for the same page, with **4 processes instead of 12 / 11**.
+- The biggest part of Rondone's own cost is the HTML chrome running in a second
+  WebContent process (~50 MB); a native chrome is the next optimisation target.
+- Launch is *launch → page load finished* for Rondone (`--smoke`, median of 3
+  runs) and *launch → URL visible via AppleScript* for Safari (polling
+  resolution ~0.3 s): different definitions, indicative only.
+- Summing RSS double-counts shared libraries, inflating multi-process browsers
+  (especially Firefox with 8 content processes mapping the same libraries).
+  Single session, local pages, no network: numbers are indicative, not a
+  statistical benchmark.
 
 ---
 
