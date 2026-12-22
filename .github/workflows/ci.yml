@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15-intel, windows-latest]
+        os: [ubuntu-22.04, macos-latest, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +25,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -33,6 +35,38 @@ jobs:
 
       - name: Release build
         run: cargo build --release --workspace
+
+      - name: Build universal macOS binary
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/rondone-macos-universal \
+            target/x86_64-apple-darwin/release/rondone \
+            target/aarch64-apple-darwin/release/rondone
+          file dist/rondone-macos-universal
+          lipo -info dist/rondone-macos-universal
+
+      - name: Upload universal macOS binary
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rondone-macos-universal
+          path: dist/rondone-macos-universal
+          retention-days: 7
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: ./target/release/rondone --smoke --smoke-timeout 30 https://example.com
+
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y xvfb
+          xvfb-run -a ./target/release/rondone --smoke --smoke-timeout 30 https://example.com
 
       - name: CLI check (Unix)
         if: runner.os != 'Windows'
