@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build-and-test:
@@ -12,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +26,6 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -36,8 +35,50 @@ jobs:
       - name: Release build
         run: cargo build --release --workspace
 
-      - name: Build universal macOS binary
-        if: runner.os == 'macOS'
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y xvfb
+          mkdir -p smoke-site
+          printf '<!doctype html><html><head><title>Rondone Smoke</title></head><body>ok</body></html>' > smoke-site/index.html
+          (cd smoke-site && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          xvfb-run -a ./target/release/rondone --smoke --smoke-timeout 30 http://127.0.0.1:8765/
+          pkill -f "http.server 8765" || true
+
+      - name: CLI check (Unix)
+        if: runner.os != 'Windows'
+        run: ./target/release/rondone --version
+
+      - name: CLI check (Windows)
+        if: runner.os == 'Windows'
+        run: .\target\release\rondone.exe --version
+
+  macos:
+    name: macOS (self-hosted, universal)
+    # The self-hosted runner executes code on the maintainer's machine, so it
+    # only picks up pushes and manual runs, never pull_request events.
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, macOS, macos-local]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: Release build (native)
+        run: cargo build --release --workspace
+
+      - name: Build universal binary (x86_64 + arm64)
         run: |
           cargo build --release --target x86_64-apple-darwin
           cargo build --release --target aarch64-apple-darwin
@@ -48,8 +89,7 @@ jobs:
           file dist/rondone-macos-universal
           lipo -info dist/rondone-macos-universal
 
-      - name: Upload universal macOS binary
-        if: runner.os == 'macOS'
+      - name: Upload universal binary
         uses: actions/upload-artifact@v4
         with:
           name: rondone-macos-universal
@@ -57,21 +97,14 @@ jobs:
           retention-days: 7
 
       - name: Smoke test (macOS)
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        run: ./target/release/rondone --smoke --smoke-timeout 30 https://example.com
-
-      - name: Smoke test (Linux)
-        if: runner.os == 'Linux'
         continue-on-error: true
         run: |
-          sudo apt-get install -y xvfb
-          xvfb-run -a ./target/release/rondone --smoke --smoke-timeout 30 https://example.com
+          mkdir -p smoke-site
+          printf '<!doctype html><html><head><title>Rondone Smoke</title></head><body>ok</body></html>' > smoke-site/index.html
+          (cd smoke-site && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          ./target/release/rondone --smoke --smoke-timeout 30 http://127.0.0.1:8765/
+          pkill -f "http.server 8765" || true
 
-      - name: CLI check (Unix)
-        if: runner.os != 'Windows'
+      - name: CLI check
         run: ./target/release/rondone --version
-
-      - name: CLI check (Windows)
-        if: runner.os == 'Windows'
-        run: .\target\release\rondone.exe --version
