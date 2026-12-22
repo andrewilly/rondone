@@ -93,8 +93,9 @@ if [ "${#BINARIES[@]}" -eq 2 ]; then
 else
   ARCH_LABEL="$(echo "$ARCHS" | tr ' ' '-')"
 fi
+# Remove zips from earlier builds so `dist/` never ships stale artifacts.
+rm -f "$DIST"/rondone-*-macos-*.zip
 ZIP="$DIST/rondone-${VERSION}-macos-${ARCH_LABEL}.zip"
-rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
 echo "Built $APP"

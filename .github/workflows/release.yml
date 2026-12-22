@@ -88,7 +88,10 @@ jobs:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - name: Build app bundle (universal) and zip
-        run: ./scripts/package-macos.sh
+        run: |
+          # Persistent workspace: clear build outputs from previous releases.
+          rm -rf dist
+          ./scripts/package-macos.sh
 
       - uses: actions/upload-artifact@v4
         with:
