@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Linux x86_64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux webview dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Package binary
+        run: |
+          mkdir -p dist
+          cp target/release/rondone dist/rondone-linux-x86_64
+          strip dist/rondone-linux-x86_64 || true
+          chmod +x dist/rondone-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/rondone-linux-x86_64
+          retention-days: 7
+
+  build-windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Package binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\rondone.exe dist\rondone-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/rondone-windows-x86_64.exe
+          retention-days: 7
+
+  build-macos:
+    name: macOS universal
+    runs-on: [self-hosted, macOS, macos-local]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build app bundle (universal) and zip
+        run: ./scripts/package-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/rondone-*-macos-universal.zip
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Rondone ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            **Rondone ${{ github.ref_name }} — first public release**
+
+            A tiny (~900 KB) cross-platform web browser shell written in Rust, rendering with
+            the web engine already shipped by the operating system (WebKit, WebView2, WebKitGTK).
+
+            ### Downloads
+            - `rondone-*-macos-universal.zip` — macOS app bundle (Intel + Apple Silicon), unzip and drag `Rondone.app` to Applications
+            - `rondone-linux-x86_64` — Linux executable, requires WebKitGTK 4.1, GTK 3 and libsoup 3 (X11/XWayland)
+            - `rondone-windows-x86_64.exe` — Windows executable, requires the WebView2 Runtime
+            - `SHA256SUMS.txt` — checksums of the assets above
+
+            ### Highlights
+            - Tabs with session restore (lazy loading of restored tabs), bookmarks, downloads panel, settings panel
+            - Token-authenticated page IPC, sanitised download paths, atomic state files
+            - `Cmd/Ctrl` shortcuts, fullscreen, stop/reload, reopen closed tab
+          files: |
+            release-assets/*
