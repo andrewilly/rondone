@@ -8,7 +8,7 @@
 
 Rondone is a native desktop browser written in Rust. It renders pages with the
 web engine already shipped by the operating system — WebKit on macOS, WebView2
-on Windows, WebKitGTK on Linux — so the whole browser is a **~900 KB** binary
+on Windows, WebKitGTK on Linux — so the whole browser is a **~965 KB** binary
 with no bundled engine to download, patch or update.
 
 > Named after the *rondone* (the common swift), the fastest bird in level
@@ -18,7 +18,7 @@ with no bundled engine to download, patch or update.
 
 ## Why Rondone
 
-- **Tiny** — a single ~900 KB executable; the `.app` bundle is about 1 MB
+- **Tiny** — a single ~965 KB executable; the `.app` bundle is about 1.1 MB
   on Intel macOS. No Chromium, no Electron, no runtime to ship.
 - **Fast** — the engine is the OS web engine, already in memory on most
   machines; the browser adds a 72 px HTML chrome on top of it.
@@ -39,6 +39,7 @@ with no bundled engine to download, patch or update.
 | **Session** | Open tabs and window geometry (size, maximized) restored on the next launch; extra tabs load lazily on first activation |
 | **Bookmarks** | Star toggle in the toolbar (`Cmd/Ctrl+D`) and a bookmarks panel to open or remove entries |
 | **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with an "Open folder" action |
+| **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, saved credentials are filled into login forms automatically |
 | **Panels** | Settings (search engine, home page) and bookmarks and downloads panels share one lazily-created overlay webview |
 | **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
 | **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
@@ -49,9 +50,9 @@ with no bundled engine to download, patch or update.
 
 | Metric | Value |
 |---|---|
-| Release binary, macOS x86_64 (LTO + strip) | 895 KB |
-| Intel-only `.app` bundle | 1.0 MB (zip: 525 KB) |
-| Universal `.app` bundle (x86_64 + arm64) | 1.9 MB |
+| Release binary, macOS x86_64 (LTO + strip) | 967 KB |
+| Intel-only `.app` bundle | 1.1 MB (zip: 562 KB) |
+| Universal `.app` bundle (x86_64 + arm64) | 2.0 MB (zip: 1.0 MB) |
 | Unit tests | 80 (56 core + 24 shell) |
 | Clean build from scratch (4 cores) | ~3 minutes |
 
@@ -135,6 +136,8 @@ All files live in one per-user directory:
 | `history.json` | visited `http`/`https` pages, de-duplicated by URL, max 5 000 entries |
 | `bookmarks.json` | bookmarked pages, max 500 entries |
 | `session.json` | open tab URLs (max 16) and window geometry (size, maximized) |
+| `vault.json` | credential vault sealed with AES-256-GCM (contains no plaintext) |
+| `vault.key` | 32-byte vault key, hex-encoded, mode 0600 (same directory) |
 
 ```json
 {
@@ -179,9 +182,16 @@ the parent console when launched from a terminal.
 - **Panels** — settings, bookmarks and downloads panels are local HTML built
   from embedded strings; page data (titles, URLs) is inserted with
   `textContent` only, so page content cannot inject markup.
-- **State files** — `settings.json`, `history.json`, `bookmarks.json` and
-  `session.json` are written through a temporary file plus rename, so a crash
-  cannot leave a truncated file behind.
+- **Credentials** — passwords are stored only inside `vault.json`, encrypted
+  with AES-256-GCM under a random 32-byte key kept in `vault.key` (mode 0600 on
+  Unix, per-user profile ACLs on Windows). Only `https://` origins and loopback
+  `http://localhost` / `127.0.0.1` / `[::1]` are accepted; the browser chrome
+  never receives the password (the save prompt shows origin and username
+  only); filled credentials are only sent back to the page that asked for its
+  own origin; passwords are wiped from memory on drop (best effort).
+- **State files** — `settings.json`, `history.json`, `bookmarks.json`,
+  `session.json` and `vault.json` are written through a temporary file plus
+  rename, so a crash cannot leave a truncated file behind.
 - **No network code of our own** — all HTTP(S), cookies, TLS and certificate
   handling is delegated to the OS web engine.
 
@@ -197,6 +207,7 @@ crates/
     history.rs          history.json
     bookmarks.rs        bookmarks.json
     session.rs          session.json (tabs + window geometry)
+    vault.rs            credential vault: model, origin policy, AES-256-GCM seal/open
     downloads.rs        file-name sanitising, unique download paths
     paths.rs            per-OS config and downloads directories (no dirs crate)
     fsutil.rs           atomic file writes
@@ -207,7 +218,9 @@ crates/
     settings.html       settings panel
     bookmarks.html      bookmarks panel
     downloads.html      downloads panel
-    shortcuts.rs        script injected into pages (token-authenticated)
+    shortcuts.rs        script injected into pages (token-authenticated),
+                        login form detection, autofill and capture
+    secrets.rs          vault.key creation (0600) and key loading
     icon.rs             window icon embedded as raw RGBA
     console.rs          Windows console attach for GUI-subsystem release builds
     cli.rs              argument parsing
@@ -267,7 +280,13 @@ on the Windows runner in CI.
 ## Known limitations
 
 - One window per process; no tab reordering, dragging or tear-off
-- No autofill, password manager or extensions
+- No extensions
+- Saved credentials: one entry is filled per origin (the most recent); there is
+  no panel yet to list or delete saved logins — delete `vault.json` and
+  `vault.key` to reset the vault
+- The vault key is a 0600 file in the config directory (no OS keychain
+  integration), so anyone who can read your user profile can decrypt the vault
+- No master password and no credential sync
 - Bookmarks panel only opens/removes entries (no search, rename or folders)
 - Downloads panel has no progress indicator and covers the current session only
 - On Linux only X11/XWayland is supported (wry child webviews)
@@ -278,6 +297,7 @@ on the Windows runner in CI.
 
 - History panel with search
 - Download progress and persisted download list
+- Credentials panel (list and remove saved logins)
 - Address bar suggestions from history and bookmarks
 - Tabs: session-wide closed-tab stack, middle-click close
 

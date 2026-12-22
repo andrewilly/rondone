@@ -62,6 +62,100 @@ pub const CONTENT_INIT_JS: &str = r#"
     e.preventDefault();
     send(action);
   }, true);
+
+  // ---- credential manager ------------------------------------------------
+  // Only https origins and loopback http may store or receive credentials.
+  function loginOrigin() {
+    var origin = '';
+    try { origin = window.location.origin || ''; } catch (_) { return ''; }
+    if (origin.indexOf('https://') === 0) return origin;
+    if (origin.indexOf('http://localhost') === 0 || origin.indexOf('http://127.0.0.1') === 0 || origin.indexOf('http://[::1]') === 0) return origin;
+    return '';
+  }
+
+  function visibleInput(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    var style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    var rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function findLoginForm() {
+    var passwords = [];
+    var inputs = document.querySelectorAll('input[type="password"]');
+    for (var i = 0; i < inputs.length; i++) {
+      if (visibleInput(inputs[i])) passwords.push(inputs[i]);
+    }
+    if (passwords.length !== 1) return null;
+    var password = passwords[0];
+    var scope = password.form || document;
+    var fields = scope.querySelectorAll('input');
+    var username = null;
+    for (var j = 0; j < fields.length; j++) {
+      var el = fields[j];
+      if (el === password) break;
+      var type = (el.getAttribute('type') || 'text').toLowerCase();
+      if ((type === 'text' || type === 'email' || type === 'tel') && visibleInput(el)) username = el;
+    }
+    return { username: username, password: password };
+  }
+
+  function fillCredential(cred) {
+    if (!cred || typeof cred.username !== 'string' || typeof cred.password !== 'string') return;
+    var form = findLoginForm();
+    if (!form || form.password.value) return;
+    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    if (form.username && !form.username.value) {
+      setter.call(form.username, cred.username);
+      form.username.dispatchEvent(new Event('input', { bubbles: true }));
+      form.username.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    setter.call(form.password, cred.password);
+    form.password.dispatchEvent(new Event('input', { bubbles: true }));
+    form.password.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  window.__rondoneVault = { fill: fillCredential };
+
+  function captureCredential() {
+    var origin = loginOrigin();
+    if (!origin) return;
+    var form = findLoginForm();
+    if (!form || !form.password.value) return;
+    var username = form.username ? form.username.value : '';
+    send('credentials_capture', JSON.stringify({ origin: origin, username: username, password: form.password.value }));
+  }
+
+  document.addEventListener('submit', function (e) {
+    var form = e.target;
+    if (form && form.querySelector && form.querySelector('input[type="password"]')) captureCredential();
+  }, true);
+
+  document.addEventListener('click', function (e) {
+    var el = e.target;
+    while (el && el.tagName !== 'BUTTON' && el.tagName !== 'INPUT') { el = el.parentElement; }
+    if (!el) return;
+    var type = (el.getAttribute('type') || '').toLowerCase();
+    var submits = (el.tagName === 'BUTTON' && (type === '' || type === 'submit')) || (el.tagName === 'INPUT' && type === 'submit');
+    if (submits) setTimeout(captureCredential, 50);
+  }, true);
+
+  function requestCredential() {
+    var origin = loginOrigin();
+    if (!origin || !findLoginForm()) return;
+    send('credentials_lookup', origin);
+  }
+
+  function scheduleLookup() {
+    setTimeout(requestCredential, 250);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', scheduleLookup);
+  } else {
+    scheduleLookup();
+  }
 })();
 "#;
 

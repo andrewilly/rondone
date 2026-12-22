@@ -13,6 +13,7 @@ pub mod paths;
 pub mod search;
 pub mod session;
 pub mod settings;
+pub mod vault;
 
 pub use bookmarks::Bookmarks;
 pub use downloads::{file_name_from_url, sanitize_filename, unique_path};
@@ -21,3 +22,4 @@ pub use paths::{config_dir, downloads_dir};
 pub use search::{display_label, resolve_input, search_url, SearchEngine};
 pub use session::{Session, WindowState};
 pub use settings::Settings;
+pub use vault::Vault;

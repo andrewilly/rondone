@@ -28,6 +28,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # never clean ~/.cargo/bin on the self-hosted runner
+          cache-bin: false
 
       - name: Unit tests
         run: cargo test --workspace
@@ -71,6 +74,9 @@ jobs:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # never clean ~/.cargo/bin on the self-hosted runner
+          cache-bin: false
 
       - name: Unit tests
         run: cargo test --workspace

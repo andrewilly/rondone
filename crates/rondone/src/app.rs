@@ -8,9 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rondone_core::session::is_restorable;
 use rondone_core::settings::DEFAULT_HOME;
+use rondone_core::vault::{is_allowed_origin, MAX_PASSWORD_LEN, MAX_USERNAME_LEN};
 use rondone_core::{
     display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, Bookmarks,
-    History, SearchEngine, Session, Settings, WindowState,
+    History, SearchEngine, Session, Settings, Vault, WindowState,
 };
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -24,6 +25,7 @@ use wry::{Rect, WebView, WebViewBuilder};
 use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, DOWNLOADS_HTML, SETTINGS_HTML};
 use crate::cli::Cli;
 use crate::icon;
+use crate::secrets;
 use crate::shortcuts::content_init_script;
 use crate::smoke::{self, Smoke};
 
@@ -89,7 +91,7 @@ impl SettingsPayload {
 
 /// Actions a web page is allowed to trigger (keyboard shortcuts and
 /// `target="_blank"`). Anything else is ignored.
-const CONTENT_ACTIONS: [&str; 10] = [
+const CONTENT_ACTIONS: [&str; 12] = [
     "focus_address",
     "reload",
     "stop",
@@ -100,6 +102,8 @@ const CONTENT_ACTIONS: [&str; 10] = [
     "reopen_tab",
     "toggle_fullscreen",
     "toggle_bookmark",
+    "credentials_lookup",
+    "credentials_capture",
 ];
 
 /// Which panel the overlay webview is currently showing.
@@ -125,6 +129,32 @@ struct DownloadRecord {
     status: DownloadStatus,
 }
 
+/// Credential captured from a login form; held only until the user answers the
+/// "save password?" prompt in the chrome.
+#[derive(Clone, Deserialize)]
+struct CapturedCredential {
+    origin: String,
+    #[serde(default)]
+    username: String,
+    password: String,
+}
+
+impl Drop for CapturedCredential {
+    fn drop(&mut self) {
+        // Best-effort wipe before the buffer is released.
+        unsafe {
+            self.password.as_bytes_mut().fill(0);
+        }
+    }
+}
+
+/// What the chrome prompt shows: never the password.
+#[derive(Debug, Clone, Serialize)]
+struct CredentialPromptView {
+    origin: String,
+    username: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TabView {
@@ -146,6 +176,7 @@ struct ChromeView {
     can_back: bool,
     can_forward: bool,
     bookmarked: bool,
+    credential_prompt: Option<CredentialPromptView>,
 }
 
 /// Events delivered to the winit event loop from webview callbacks.
@@ -201,6 +232,10 @@ pub struct App {
     bookmarks_path: PathBuf,
     closed_tabs: Vec<String>,
     downloads: Vec<DownloadRecord>,
+    vault: Option<Vault>,
+    vault_key: Option<[u8; rondone_core::vault::KEY_LEN]>,
+    vault_path: PathBuf,
+    pending_credential: Option<CapturedCredential>,
     persist: bool,
     initial_url: String,
     downloads_dir: PathBuf,
@@ -242,6 +277,12 @@ pub fn run(cli: &Cli) -> u8 {
         Bookmarks::default()
     } else {
         Bookmarks::load(&bookmarks_path)
+    };
+    let vault_path = config_dir.join("vault.json");
+    let (vault_key, vault) = if smoke {
+        (None, None)
+    } else {
+        load_vault(&config_dir, &vault_path)
     };
     let session_path = config_dir.join("session.json");
     let restore_session = cli.url.is_none() && !smoke;
@@ -312,6 +353,10 @@ pub fn run(cli: &Cli) -> u8 {
         next_tab_id: 1,
         closed_tabs: Vec::new(),
         downloads: Vec::new(),
+        vault,
+        vault_key,
+        vault_path,
+        pending_credential: None,
         chrome_ready: false,
         last_state_json: String::new(),
         loading_deadline: None,
@@ -391,6 +436,37 @@ fn remember_closed_tab(closed: &mut Vec<String>, url: &str) {
     closed.push(url.to_string());
     if closed.len() > MAX_CLOSED_TABS {
         closed.remove(0);
+    }
+}
+
+/// Load the sealed vault using the OS-stored key. A failure disables the
+/// feature for this session instead of overwriting the user's data.
+fn load_vault(
+    config_dir: &Path,
+    vault_path: &Path,
+) -> (Option<[u8; rondone_core::vault::KEY_LEN]>, Option<Vault>) {
+    let key = match secrets::load_or_create_key(config_dir) {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("rondone: credential vault disabled: {err}");
+            return (None, None);
+        }
+    };
+    if !vault_path.exists() {
+        return (Some(key), Some(Vault::default()));
+    }
+    match std::fs::read_to_string(vault_path) {
+        Ok(sealed) => match rondone_core::vault::open(&sealed, &key) {
+            Ok(vault) => (Some(key), Some(vault)),
+            Err(err) => {
+                eprintln!("rondone: cannot open credential vault: {err}");
+                (Some(key), None)
+            }
+        },
+        Err(err) => {
+            eprintln!("rondone: cannot read credential vault: {err}");
+            (Some(key), None)
+        }
     }
 }
 
@@ -752,6 +828,12 @@ impl App {
             bookmarked: active
                 .map(|tab| self.bookmarks.contains(&tab.url))
                 .unwrap_or(false),
+            credential_prompt: self.pending_credential.as_ref().map(|pending| {
+                CredentialPromptView {
+                    origin: pending.origin.clone(),
+                    username: pending.username.clone(),
+                }
+            }),
         }
     }
 
@@ -1070,6 +1152,84 @@ impl App {
         self.session = session;
     }
 
+    fn handle_credential_lookup(&mut self, tab: TabId, origin: &str) {
+        if !is_allowed_origin(origin) {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        let Some((username, password)) = vault.lookup(origin) else {
+            return;
+        };
+        let payload = serde_json::json!({ "username": username, "password": password }).to_string();
+        if let Some(index) = self.tab_index(tab) {
+            let script = format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
+            let _ = self.tabs[index].webview.evaluate_script(&script);
+        }
+        self.log(format_args!("credential autofilled for {origin}"));
+    }
+
+    fn handle_credential_capture(&mut self, value: &str) {
+        let Ok(captured) = serde_json::from_str::<CapturedCredential>(value) else {
+            return;
+        };
+        if !is_allowed_origin(&captured.origin)
+            || captured.password.is_empty()
+            || captured.password.len() > MAX_PASSWORD_LEN
+            || captured.username.len() > MAX_USERNAME_LEN
+        {
+            return;
+        }
+        if self.vault.is_none() {
+            return;
+        }
+        // Nothing to ask when the exact same credential is already stored.
+        if let Some(vault) = &self.vault {
+            if let Some((saved_user, saved_pass)) = vault.lookup(&captured.origin) {
+                if saved_user == captured.username && saved_pass == captured.password {
+                    return;
+                }
+            }
+        }
+        self.log(format_args!("credential captured for {}", captured.origin));
+        self.pending_credential = Some(captured);
+        self.push_state();
+    }
+
+    fn save_pending_credential(&mut self) {
+        let Some(pending) = self.pending_credential.take() else {
+            return;
+        };
+        let added = match &mut self.vault {
+            Some(vault) => vault.add(&pending.origin, &pending.username, &pending.password),
+            None => false,
+        };
+        if added {
+            self.save_vault();
+            self.log(format_args!("credential saved for {}", pending.origin));
+        }
+        self.push_state();
+    }
+
+    fn dismiss_pending_credential(&mut self) {
+        if self.pending_credential.take().is_some() {
+            self.push_state();
+        }
+    }
+
+    fn save_vault(&self) {
+        let (Some(vault), Some(key)) = (&self.vault, &self.vault_key) else {
+            return;
+        };
+        match rondone_core::vault::seal(vault, key) {
+            Ok(sealed) => {
+                if let Err(err) = rondone_core::fsutil::write_atomic(&self.vault_path, &sealed) {
+                    eprintln!("rondone: cannot save credential vault: {err}");
+                }
+            }
+            Err(err) => eprintln!("rondone: cannot seal credential vault: {err}"),
+        }
+    }
+
     fn handle_chrome_ipc(&mut self, event_loop: &ActiveEventLoop, raw: &str) {
         let Ok(message) = serde_json::from_str::<IpcMessage>(raw) else {
             return;
@@ -1138,11 +1298,13 @@ impl App {
             "toggle_fullscreen" => self.toggle_fullscreen(),
             "stop" => self.stop_active(),
             "reopen_tab" => self.reopen_closed_tab(),
+            "credential_save" => self.save_pending_credential(),
+            "credential_dismiss" => self.dismiss_pending_credential(),
             _ => {}
         }
     }
 
-    fn handle_content_ipc(&mut self, event_loop: &ActiveEventLoop, raw: &str) {
+    fn handle_content_ipc(&mut self, event_loop: &ActiveEventLoop, tab: TabId, raw: &str) {
         let Ok(message) = serde_json::from_str::<IpcMessage>(raw) else {
             return;
         };
@@ -1195,6 +1357,8 @@ impl App {
             "toggle_bookmark" => self.toggle_bookmark(),
             "stop" => self.stop_active(),
             "reopen_tab" => self.reopen_closed_tab(),
+            "credentials_lookup" => self.handle_credential_lookup(tab, &message.value),
+            "credentials_capture" => self.handle_credential_capture(&message.value),
             _ => {}
         }
     }
@@ -1401,7 +1565,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ContentIpc { tab, raw } => {
                 // Only the page the user is looking at may use shortcuts.
                 if self.active == Some(tab) {
-                    self.handle_content_ipc(event_loop, &raw);
+                    self.handle_content_ipc(event_loop, tab, &raw);
                 }
             }
             UserEvent::TitleChanged { tab, title } => {
