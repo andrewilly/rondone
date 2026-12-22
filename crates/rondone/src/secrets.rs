@@ -9,7 +9,6 @@
 //! unprotected.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rondone_core::vault::KEY_LEN;
@@ -49,6 +48,7 @@ fn store_key(path: &Path, value: &str) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
+        use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = fs::OpenOptions::new()
             .write(true)
