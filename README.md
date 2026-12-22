@@ -40,7 +40,7 @@ with no bundled engine to download, patch or update.
 | **Bookmarks** | Star toggle in the toolbar (`Cmd/Ctrl+D`) and a bookmarks panel to open or remove entries |
 | **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with an "Open folder" action |
 | **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, forms are filled automatically (most recent account, or the account matching a typed username), and a saved-logins panel fills or removes entries |
-| **Desktop integration** | Window icon and geometry (size, position, maximized) restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns` |
+| **Desktop integration** | Window icon and geometry (size, position, maximized) restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
 | **Panels** | Settings (search engine, home page) and bookmarks and downloads panels share one lazily-created overlay webview |
 | **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
 | **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
@@ -51,8 +51,8 @@ with no bundled engine to download, patch or update.
 
 | Metric | Value |
 |---|---|
-| Release binary, macOS x86_64 (LTO + strip) | 988 KB |
-| Intel-only `.app` bundle | 1.1 MB (zip: 566 KB) |
+| Release binary, macOS x86_64 (LTO + strip) | 996 KB |
+| Intel-only `.app` bundle | 1.1 MB (zip: 570 KB) |
 | Universal `.app` bundle (x86_64 + arm64) | 2.1 MB (zip: 1.0 MB) |
 | Unit tests | 80 (56 core + 24 shell) |
 | Clean build from scratch (4 cores) | ~3 minutes |
@@ -158,6 +158,7 @@ Search engines: `duckduckgo` (default), `google`, `bing`, `brave`, `startpage`.
 Environment variables:
 
 - `RONDONE_LOG=1` — print lifecycle events to stderr.
+- `RONDONE_USER_AGENT` — override the user agent used for pages (default: Safari-like on macOS, webview default elsewhere).
 
 ### Command line
 

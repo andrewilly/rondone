@@ -9,6 +9,7 @@ mod icon;
 mod secrets;
 mod shortcuts;
 mod smoke;
+mod user_agent;
 
 use std::process::ExitCode;
 

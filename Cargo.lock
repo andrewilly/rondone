@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "rondone"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "getrandom",
  "gtk",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "rondone-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes-gcm",
  "base64",

@@ -28,6 +28,7 @@ use crate::icon;
 use crate::secrets;
 use crate::shortcuts::content_init_script;
 use crate::smoke::{self, Smoke};
+use crate::user_agent;
 
 /// Height of the toolbar row, in logical pixels.
 pub const TOOLBAR_HEIGHT: f64 = 40.0;
@@ -676,6 +677,11 @@ impl App {
                 let _ = downloads_proxy.send_event(UserEvent::DownloadFinished { url, ok });
             });
 
+        // Safari-compatible user agent on macOS: the WKWebView default lacks the
+        // Safari tokens and sites such as Gmail reject it as unsupported.
+        if let Some(user_agent) = user_agent::user_agent() {
+            builder = builder.with_user_agent(user_agent);
+        }
         if let Some(url) = start_url {
             builder = builder.with_url(url);
         }
