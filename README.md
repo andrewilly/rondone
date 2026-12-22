@@ -4,7 +4,7 @@
 
 Rondone is a native desktop browser written in Rust. It renders pages with the
 web engine already shipped by the operating system — WebKit on macOS, WebView2
-on Windows, WebKitGTK on Linux — so the entire browser is a **~860 KB** binary
+on Windows, WebKitGTK on Linux — so the entire browser is a **~895 KB** binary
 with no bundled engine to download or update.
 
 > Named after the *rondone* (the common swift), the fastest bird in level
@@ -12,7 +12,7 @@ with no bundled engine to download or update.
 
 ## Status
 
-Version 0.5.0:
+Version 0.6.0:
 
 - Minimal, theme-aware browser chrome (light/dark follows the system)
 - Tabs: tab strip with new / select / close, per-tab history navigation state;
@@ -22,9 +22,13 @@ Version 0.5.0:
   hidden until you pick them (no page load, no network)
 - Address bar: accepts URLs, bare host names (`example.com`), `localhost`
   addresses, and search queries
-- Back / Forward / Reload / Home, Fullscreen (`F11` / `Ctrl+Cmd+F`)
+- Back / Forward / Reload / Home, Fullscreen (`F11` / `Ctrl+Cmd+F`); the reload
+  button becomes Stop while loading (also `Esc` on a loading page)
+- Reopen the last closed tab with `Cmd/Ctrl + Shift + T` (bounded in-memory
+  stack of 10)
 - Downloads saved automatically to `~/Downloads` with sanitised, collision-free
-  names
+  names, listed in a downloads panel (pending / done / failed) with an
+  "Open folder" action
 - Bookmarks: star toggle in the toolbar (`Cmd/Ctrl + D`) and a bookmarks panel
   to open or remove entries, saved to `bookmarks.json`
 - Settings panel (search engine, home page) saved to `settings.json`; both
@@ -41,8 +45,8 @@ Version 0.5.0:
 
 | Metric | Value |
 |---|---|
-| Release binary (macOS x86_64, LTO + strip) | 861 KB |
-| Universal `.app` bundle (x86_64 + arm64, with icon) | 1.8 MB |
+| Release binary (macOS x86_64, LTO + strip) | 895 KB |
+| Universal `.app` bundle (x86_64 + arm64, with icon) | 1.9 MB |
 | Clean build from scratch (4 cores) | ~3 min |
 
 ## Keyboard shortcuts
@@ -53,11 +57,12 @@ Version 0.5.0:
 | `Cmd/Ctrl + R` | Reload |
 | `Cmd/Ctrl + D` | Bookmark / unbookmark the current page |
 | `Cmd/Ctrl + T` | New tab |
+| `Cmd/Ctrl + Shift + T` | Reopen the last closed tab |
 | `Cmd/Ctrl + W` | Close the active tab (closes the window on the last tab) |
 | `Cmd/Ctrl + [` / `Alt + ←` | Back |
 | `Cmd/Ctrl + ]` / `Alt + →` | Forward |
 | `F11` / `Ctrl+Cmd+F` | Toggle fullscreen |
-| `Esc` | Leave the address bar (or close settings) |
+| `Esc` | Leave the address bar, stop a loading page, or close a panel |
 
 ## Build and run
 
@@ -142,6 +147,7 @@ crates/
                     chrome.html     tab strip + toolbar (72 px total)
                     settings.html   settings panel
                     bookmarks.html  bookmarks panel
+                    downloads.html  downloads panel
                     icon.rs         embedded window icon (raw RGBA)
                     shortcuts.rs    script injected into pages (token)
 scripts/
@@ -177,6 +183,10 @@ Design notes:
 - The bookmarks panel receives the list as JSON and builds rows with
   `textContent` only (page titles cannot inject markup). Bookmark toggling is
   pure logic in `rondone-core::bookmarks` (dedupe, http/https only, cap 500).
+- Chrome state updates are cached (`last_state_json`) and skipped when nothing
+  changed and the chrome page has already reported ready.
+- The downloads panel lists the current session's downloads kept in memory
+  (50 entries max); the files themselves are saved by the download handlers.
 - `scripts/make-icon.py` draws the icon with signed distance fields and writes
   either raw RGBA (embedded with `include_bytes!`) or PNG files for the macOS
   iconset; `scripts/package-macos.sh` builds `AppIcon.icns` with `iconutil`.
@@ -184,7 +194,8 @@ Design notes:
 ## Known limitations
 
 - One window; no tab reordering or tab dragging
-- Downloads have no list/progress UI: files land in `~/Downloads` silently
+- Downloads panel has no progress indicator and only covers the current
+  session (files stay in `~/Downloads`)
 - Bookmarks panel only opens/removes entries (no search, rename or folders)
 - No autofill or password manager
 - On Linux only X11/XWayland is supported (wry child webviews)
