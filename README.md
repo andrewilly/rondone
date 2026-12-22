@@ -99,6 +99,12 @@ The GitHub Actions workflow runs on every push:
   `rondone-macos-universal` artifact. It only runs on pushes and manual
   dispatches, never on `pull_request` events.
 
+Build cache: cargo's incremental `target/` directory is kept both locally (the
+packaging script reuses `target/release` for the host architecture and
+`target/<triple>/release` for the other one) and on the self-hosted runner
+(checkout keeps untracked files, so CI reuses its persistent `target/` instead
+of uploading a cache every run).
+
 ---
 
 ## Keyboard shortcuts

@@ -16,7 +16,7 @@ DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"
 ARCHS="${RONDONE_ARCHS:-x86_64 arm64}"
 
-TARGETS=()
+HOST="$(rustc -vV | sed -n 's/^host: //p')"
 BINARIES=()
 for arch in $ARCHS; do
   case "$arch" in
@@ -24,13 +24,17 @@ for arch in $ARCHS; do
     arm64|aarch64) target="aarch64-apple-darwin" ;;
     *) echo "unsupported architecture: $arch (use x86_64 or arm64)" >&2; exit 2 ;;
   esac
-  rustup target add "$target" >/dev/null
-  TARGETS+=("$target")
-  BINARIES+=("target/$target/release/rondone")
-done
-
-for target in "${TARGETS[@]}"; do
-  cargo build --release --target "$target"
+  if [ "$target" = "$HOST" ]; then
+    # Native architecture: reuse the default cargo target directory
+    # (target/release) so the incremental cache shared with `cargo build`,
+    # `cargo test` and `cargo run --release` is kept warm.
+    cargo build --release
+    BINARIES+=("target/release/rondone")
+  else
+    rustup target add "$target" >/dev/null
+    cargo build --release --target "$target"
+    BINARIES+=("target/$target/release/rondone")
+  fi
 done
 
 rm -rf "$APP"

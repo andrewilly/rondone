@@ -67,16 +67,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Keep target/ between runs: the self-hosted runner reuses the
+          # incremental build cache in its work directory instead of
+          # uploading/downloading a multi-hundred-MB cache every time.
+          clean: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # never clean ~/.cargo/bin on the self-hosted runner
-          cache-bin: false
 
       - name: Unit tests
         run: cargo test --workspace
