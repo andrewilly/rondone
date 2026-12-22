@@ -63,7 +63,7 @@ Measured on an Intel MacBook Pro (Core i5-3210M, 4 cores, 16 GB, macOS 26.7.4)
 with local HTTP pages only: `blank` (empty page) and `page` (169 KB of HTML:
 900 paragraphs, a 300-row table, 3 images). Values 15 s after launch, summing
 resident memory of the main process plus web-content and network helper
-processes (attribute by diffing `ps` snapshots taken before/after launch).
+processes (attributed by diffing `ps` snapshots taken before/after launch).
 Chrome was not installed on the test machine.
 
 | Browser | Version | Processes | RSS blank | RSS page | CPU first 15 s | Launch to page load |
