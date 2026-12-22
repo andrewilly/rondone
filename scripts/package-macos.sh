@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Build a universal (x86_64 + arm64) macOS application bundle in dist/Rondone.app.
+# Build a macOS application bundle in dist/Rondone.app plus a distributable zip.
+#
+# By default both architectures are compiled and merged with lipo into a
+# universal binary. To save time and resources set RONDONE_ARCHS, e.g.:
+#   RONDONE_ARCHS="x86_64" ./scripts/package-macos.sh   # Intel only
+#   RONDONE_ARCHS="arm64"  ./scripts/package-macos.sh   # Apple Silicon only
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,18 +14,33 @@ VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -1)"
 APP_NAME="Rondone"
 DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"
+ARCHS="${RONDONE_ARCHS:-x86_64 arm64}"
 
-rustup target add x86_64-apple-darwin aarch64-apple-darwin >/dev/null
-cargo build --release --target x86_64-apple-darwin
-cargo build --release --target aarch64-apple-darwin
+TARGETS=()
+BINARIES=()
+for arch in $ARCHS; do
+  case "$arch" in
+    x86_64|amd64) target="x86_64-apple-darwin" ;;
+    arm64|aarch64) target="aarch64-apple-darwin" ;;
+    *) echo "unsupported architecture: $arch (use x86_64 or arm64)" >&2; exit 2 ;;
+  esac
+  rustup target add "$target" >/dev/null
+  TARGETS+=("$target")
+  BINARIES+=("target/$target/release/rondone")
+done
+
+for target in "${TARGETS[@]}"; do
+  cargo build --release --target "$target"
+done
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-lipo -create \
-  "target/x86_64-apple-darwin/release/rondone" \
-  "target/aarch64-apple-darwin/release/rondone" \
-  -output "$APP/Contents/MacOS/rondone"
+if [ "${#BINARIES[@]}" -eq 1 ]; then
+  cp "${BINARIES[0]}" "$APP/Contents/MacOS/rondone"
+else
+  lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/rondone"
+fi
 
 # App icon: rendered from scripts/make-icon.py, no binary assets in the repo.
 ICONSET="$DIST/AppIcon.iconset"
@@ -63,5 +83,16 @@ PLIST
 # Ad-hoc signature so the bundle can be launched locally without a developer id.
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
+# Distributable archive next to the bundle.
+if [ "${#BINARIES[@]}" -eq 2 ]; then
+  ARCH_LABEL="universal"
+else
+  ARCH_LABEL="$(echo "$ARCHS" | tr ' ' '-')"
+fi
+ZIP="$DIST/rondone-${VERSION}-macos-${ARCH_LABEL}.zip"
+rm -f "$ZIP"
+ditto -c -k --keepParent "$APP" "$ZIP"
+
 echo "Built $APP"
 lipo -info "$APP/Contents/MacOS/rondone"
+ls -lh "$ZIP"

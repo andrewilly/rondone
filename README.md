@@ -1,70 +1,63 @@
 # Rondone
 
+[![CI](https://github.com/andrewilly/rondone/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewilly/rondone/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
+
 **The smallest, fastest cross-platform web browser shell.**
 
 Rondone is a native desktop browser written in Rust. It renders pages with the
 web engine already shipped by the operating system — WebKit on macOS, WebView2
-on Windows, WebKitGTK on Linux — so the entire browser is a **~895 KB** binary
-with no bundled engine to download or update.
+on Windows, WebKitGTK on Linux — so the whole browser is a **~900 KB** binary
+with no bundled engine to download, patch or update.
 
 > Named after the *rondone* (the common swift), the fastest bird in level
 > flight: tiny, built to fly, and always in the air.
 
-## Status
+---
 
-Version 0.6.0:
+## Why Rondone
 
-- Minimal, theme-aware browser chrome (light/dark follows the system)
-- Tabs: tab strip with new / select / close, per-tab history navigation state;
-  `target="_blank"` links and `window.open` open in a new tab
-- Session restore: open tabs and window geometry (size, maximized) are saved to
-  `session.json`; on restart the first tab loads and the others stay blank and
-  hidden until you pick them (no page load, no network)
-- Address bar: accepts URLs, bare host names (`example.com`), `localhost`
-  addresses, and search queries
-- Back / Forward / Reload / Home, Fullscreen (`F11` / `Ctrl+Cmd+F`); the reload
-  button becomes Stop while loading (also `Esc` on a loading page)
-- Reopen the last closed tab with `Cmd/Ctrl + Shift + T` (bounded in-memory
-  stack of 10)
-- Downloads saved automatically to `~/Downloads` with sanitised, collision-free
-  names, listed in a downloads panel (pending / done / failed) with an
-  "Open folder" action
-- Bookmarks: star toggle in the toolbar (`Cmd/Ctrl + D`) and a bookmarks panel
-  to open or remove entries, saved to `bookmarks.json`
-- Settings panel (search engine, home page) saved to `settings.json`; both
-  panels share one lazily created overlay webview that is dropped when closed
-- App icon rendered by `scripts/make-icon.py` (no binary assets): embedded as
-  raw RGBA for the Windows/X11 window icon and turned into `AppIcon.icns` for
-  the macOS bundle
-- Keyboard shortcuts that work while a page has focus
-- Browsing history persisted as JSON; all state files are written atomically
-- Hardened IPC bridge: pages cannot drive the browser through `window.ipc`
-- Scripted `--smoke` mode that drives the real chrome DOM end-to-end (for CI)
+- **Tiny** — a single ~900 KB executable; the `.app` bundle is about 1 MB
+  on Intel macOS. No Chromium, no Electron, no runtime to ship.
+- **Fast** — the engine is the OS web engine, already in memory on most
+  machines; the browser adds a 72 px HTML chrome on top of it.
+- **Native everywhere** — one Rust codebase for macOS (Intel + Apple Silicon),
+  Windows and Linux.
+- **Lean by design** — restored tabs stay empty and hidden until picked, panel
+  webviews are destroyed when closed, and state updates are de-duplicated.
+- **Private by default** — no telemetry, no accounts, no background services.
 
-## Measured on the development machine
+---
+
+## Features
+
+| Area | What you get |
+|---|---|
+| **Tabs** | Tab strip with new / select / close; per-tab history navigation; `target="_blank"` and `window.open` open a new tab; reopen closed tab (`Cmd/Ctrl+Shift+T`) |
+| **Navigation** | Address bar with URL, host name, `localhost` and search-query resolution; Back / Forward / Reload / Home / Stop; 5 search engines |
+| **Session** | Open tabs and window geometry (size, maximized) restored on the next launch; extra tabs load lazily on first activation |
+| **Bookmarks** | Star toggle in the toolbar (`Cmd/Ctrl+D`) and a bookmarks panel to open or remove entries |
+| **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with an "Open folder" action |
+| **Panels** | Settings (search engine, home page) and bookmarks and downloads panels share one lazily-created overlay webview |
+| **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
+| **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
+
+---
+
+## Measurements
 
 | Metric | Value |
 |---|---|
-| Release binary (macOS x86_64, LTO + strip) | 895 KB |
-| Universal `.app` bundle (x86_64 + arm64, with icon) | 1.9 MB |
-| Clean build from scratch (4 cores) | ~3 min |
+| Release binary, macOS x86_64 (LTO + strip) | 895 KB |
+| Intel-only `.app` bundle | 1.0 MB (zip: 525 KB) |
+| Universal `.app` bundle (x86_64 + arm64) | 1.9 MB |
+| Unit tests | 80 (56 core + 24 shell) |
+| Clean build from scratch (4 cores) | ~3 minutes |
 
-## Keyboard shortcuts
+---
 
-| Shortcut | Action |
-|---|---|
-| `Cmd/Ctrl + L` | Focus the address bar |
-| `Cmd/Ctrl + R` | Reload |
-| `Cmd/Ctrl + D` | Bookmark / unbookmark the current page |
-| `Cmd/Ctrl + T` | New tab |
-| `Cmd/Ctrl + Shift + T` | Reopen the last closed tab |
-| `Cmd/Ctrl + W` | Close the active tab (closes the window on the last tab) |
-| `Cmd/Ctrl + [` / `Alt + ←` | Back |
-| `Cmd/Ctrl + ]` / `Alt + →` | Forward |
-| `F11` / `Ctrl+Cmd+F` | Toggle fullscreen |
-| `Esc` | Leave the address bar, stop a loading page, or close a panel |
-
-## Build and run
+## Getting started
 
 Requirements: a recent stable Rust toolchain (`rustc >= 1.85`).
 
@@ -74,54 +67,74 @@ cargo run --release -- example.com        # opens https://example.com
 cargo run --release -- "rust browser"     # searches the web
 ```
 
-### Platform dependencies
+### Platform requirements
 
-- **macOS**: none (Xcode Command Line Tools are enough; WebKit is part of the OS)
-- **Windows**: the WebView2 Runtime (preinstalled on Windows 11 and most Windows 10 machines)
-- **Linux**: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev` (Debian/Ubuntu names) at build time,
-  and WebKitGTK 4.1 at runtime. On Wayland sessions Rondone runs through XWayland.
+| OS | Build requirements | Runtime |
+|---|---|---|
+| **macOS** | Xcode Command Line Tools | WebKit (part of the OS) |
+| **Windows** | MSVC toolchain | WebView2 Runtime (preinstalled on Windows 11 and most Windows 10) |
+| **Linux** | `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev` (Debian/Ubuntu) | WebKitGTK 4.1; runs through X11/XWayland (X11 backend is selected automatically) |
 
-### Tests
-
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
-```
-
-### End-to-end smoke test
-
-`--smoke` loads a URL, waits for the page to finish loading, probes the chrome
-and the page viewport, then clicks the real "new tab" button, checks that a
-second tab appeared, clicks its close button and checks that the original tab
-is active again. Every step travels through the same DOM and IPC paths real
-input uses.
+### macOS application bundle
 
 ```sh
-./target/release/rondone --smoke https://example.com
-# SMOKE OK url=https://example.com/ title="Example Domain" content=1200x605 tabs=1 elapsed_ms=812
+./scripts/package-macos.sh                              # universal (x86_64 + arm64)
+RONDONE_ARCHS="x86_64" ./scripts/package-macos.sh       # Intel only, faster build
+RONDONE_ARCHS="arm64"  ./scripts/package-macos.sh       # Apple Silicon only
 ```
 
-Exit code is `0` on success and `1` on timeout, state-sync mismatch or tab
-bookkeeping failure.
+The script builds the release binary, generates the app icon from
+`scripts/make-icon.py`, creates `dist/Rondone.app` with an ad-hoc signature and
+packs `dist/rondone-<version>-macos-<arch>.zip`.
 
-### macOS universal bundle
+### CI artifacts
 
-```sh
-./scripts/package-macos.sh
-# dist/Rondone.app — universal (x86_64 arm64)
-```
+The GitHub Actions workflow runs on every push:
+
+- **ubuntu-22.04** and **windows-latest** (GitHub-hosted): unit tests, release
+  build, CLI check; Linux also runs the smoke test under Xvfb.
+- **macOS self-hosted** runner (label `macos-local`): unit tests, release build,
+  universal binary via `lipo`, smoke test, and uploads the
+  `rondone-macos-universal` artifact. It only runs on pushes and manual
+  dispatches, never on `pull_request` events.
+
+---
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Cmd/Ctrl + L` | Focus the address bar |
+| `Cmd/Ctrl + R` | Reload |
+| `Cmd/Ctrl + T` | New tab |
+| `Cmd/Ctrl + Shift + T` | Reopen the last closed tab |
+| `Cmd/Ctrl + W` | Close the active tab (closes the window on the last tab) |
+| `Cmd/Ctrl + D` | Bookmark / unbookmark the current page |
+| `Cmd/Ctrl + [` / `Alt + ←` | Back |
+| `Cmd/Ctrl + ]` / `Alt + →` | Forward |
+| `F11` / `Ctrl+Cmd+F` | Toggle fullscreen |
+| `Esc` | Leave the address bar, stop a loading page, or close a panel |
+
+Shortcuts work both in the browser chrome and while a web page has focus.
+
+---
 
 ## Configuration and data
 
-| File | Location |
-|---|---|
-| `settings.json` | macOS `~/Library/Application Support/rondone/` · Windows `%APPDATA%\rondone\` · Linux `$XDG_CONFIG_HOME/rondone/` (or `~/.config/rondone/`) |
-| `history.json` | same directory |
-| `session.json` | same directory — URLs of the open tabs (max 16) and window size/maximized state, restored on the next launch |
-| `bookmarks.json` | same directory — bookmarks (max 500), toggled with the star or `Cmd/Ctrl + D` |
+All files live in one per-user directory:
 
-`settings.json` is written by the settings overlay (sliders button in the
-toolbar):
+| OS | Directory |
+|---|---|
+| macOS | `~/Library/Application Support/rondone/` |
+| Windows | `%APPDATA%\rondone\` |
+| Linux | `$XDG_CONFIG_HOME/rondone/` or `~/.config/rondone/` |
+
+| File | Content |
+|---|---|
+| `settings.json` | `home_url` and `search_engine` (edited from the settings panel) |
+| `history.json` | visited `http`/`https` pages, de-duplicated by URL, max 5 000 entries |
+| `bookmarks.json` | bookmarked pages, max 500 entries |
+| `session.json` | open tab URLs (max 16) and window geometry (size, maximized) |
 
 ```json
 {
@@ -130,80 +143,153 @@ toolbar):
 }
 ```
 
-Supported search engines: `duckduckgo` (default), `google`, `bing`, `brave`, `startpage`.
+Search engines: `duckduckgo` (default), `google`, `bing`, `brave`, `startpage`.
 
-Set `RONDONE_LOG=1` to print lifecycle events to stderr.
+Environment variables:
+
+- `RONDONE_LOG=1` — print lifecycle events to stderr.
+
+### Command line
+
+```
+rondone [OPTIONS] [URL]
+
+  URL                        Address to open on startup (URL or search query)
+  --smoke                    Load the URL, verify chrome and tabs, then exit (for CI)
+  --smoke-timeout <SECONDS>  Timeout for --smoke (default: 20)
+  -h, --help                 Print help
+  -V, --version              Print version
+```
+
+Release builds on Windows use the GUI subsystem: double-clicking the executable
+opens no console window, while `--help`, `--version` and `--smoke` still write to
+the parent console when launched from a terminal.
+
+---
+
+## Security model
+
+- **IPC from pages** — the injected shortcut script carries a per-session random
+  token. `window.ipc` is reachable by every page, but the host ignores any
+  message without the token, outside the shortcut action whitelist, or coming
+  from a background tab.
+- **Downloads** — destination file names are rebuilt inside the downloads
+  directory from a sanitised name (path separators and control characters
+  dropped, length bounded) and never overwrite an existing file.
+- **Panels** — settings, bookmarks and downloads panels are local HTML built
+  from embedded strings; page data (titles, URLs) is inserted with
+  `textContent` only, so page content cannot inject markup.
+- **State files** — `settings.json`, `history.json`, `bookmarks.json` and
+  `session.json` are written through a temporary file plus rename, so a crash
+  cannot leave a truncated file behind.
+- **No network code of our own** — all HTTP(S), cookies, TLS and certificate
+  handling is delegated to the OS web engine.
+
+---
 
 ## Architecture
 
 ```
 crates/
-  rondone-core/   Pure logic, no platform code: address resolution, search
-                  engines, settings, history, config paths, tab labels.
-                  Fully unit tested.
-  rondone/        Desktop shell:
-                    app.rs      winit event loop, tabs, chrome, overlay, IPC
-                    smoke.rs    pure state machine driving the --smoke run
-                    chrome.html     tab strip + toolbar (72 px total)
-                    settings.html   settings panel
-                    bookmarks.html  bookmarks panel
-                    downloads.html  downloads panel
-                    icon.rs         embedded window icon (raw RGBA)
-                    shortcuts.rs    script injected into pages (token)
+  rondone-core/       Pure logic, no platform code, fully unit tested
+    search.rs           address resolution, search engines, tab labels
+    settings.rs         settings.json
+    history.rs          history.json
+    bookmarks.rs        bookmarks.json
+    session.rs          session.json (tabs + window geometry)
+    downloads.rs        file-name sanitising, unique download paths
+    paths.rs            per-OS config and downloads directories (no dirs crate)
+    fsutil.rs           atomic file writes
+  rondone/            Desktop shell
+    app.rs              winit event loop, tabs, chrome, panel overlay, IPC
+    smoke.rs            pure state machine driving the --smoke run
+    chrome.html         tab strip + toolbar (72 px total)
+    settings.html       settings panel
+    bookmarks.html      bookmarks panel
+    downloads.html      downloads panel
+    shortcuts.rs        script injected into pages (token-authenticated)
+    icon.rs             window icon embedded as raw RGBA
+    console.rs          Windows console attach for GUI-subsystem release builds
+    cli.rs              argument parsing
 scripts/
-  package-macos.sh
+  package-macos.sh      macOS .app + zip builder (universal or single-arch)
+  make-icon.py          procedural icon renderer (RGBA / PNG, no image libraries)
 ```
 
 Design notes:
 
-- One wry webview per tab, added as a child of the window content view
-  (`build_as_child`); inactive tabs are hidden with `set_visible(false)` and
-  closing a tab drops its webview, which removes it from the window.
-- The chrome is ordinary HTML/CSS/JS in its own webview above the tabs: it
-  costs no extra binary size and adapts to system theme and DPI automatically.
-  The settings overlay is a lazily created third webview covering the page area.
-- The injected page script carries a per-session random token. Pages can reach
-  `window.ipc`, but the host ignores any message without that token, outside
-  the shortcut action whitelist, or coming from a background tab.
-- A 15 s watchdog clears the loading indicator when a navigation never commits
-  (DNS or TLS failures produce no load events in WebKit-based engines).
-- Restored tabs are created hidden and empty with a pending URL and only load
-  when first activated; the panel overlay webview is dropped when closed.
-  Window size and maximized state are stored in `session.json` (clamped in
-  `rondone-core`) and restored before the first tab is created.
-  Idle footprint stays that of a single open page (measured: 86.7 MB RSS with
-  three restored tabs vs 86.8 MB with one open page).
-- Downloads: the destination is always rebuilt inside the downloads directory
-  from a sanitised file name (`sanitize_filename` drops path separators and
-  control characters, `unique_path` adds ` (n)` on collisions). Both helpers are
-  pure and unit tested.
-- `settings.json`, `history.json`, `session.json` and `bookmarks.json` are
-  written through a temporary file plus rename (`fsutil::write_atomic`), so a
-  crash cannot leave a truncated file behind.
-- The bookmarks panel receives the list as JSON and builds rows with
-  `textContent` only (page titles cannot inject markup). Bookmark toggling is
-  pure logic in `rondone-core::bookmarks` (dedupe, http/https only, cap 500).
-- Chrome state updates are cached (`last_state_json`) and skipped when nothing
-  changed and the chrome page has already reported ready.
-- The downloads panel lists the current session's downloads kept in memory
-  (50 entries max); the files themselves are saved by the download handlers.
-- `scripts/make-icon.py` draws the icon with signed distance fields and writes
-  either raw RGBA (embedded with `include_bytes!`) or PNG files for the macOS
-  iconset; `scripts/package-macos.sh` builds `AppIcon.icns` with `iconutil`.
+- **One webview per tab**, added as a child of the window content view
+  (`build_as_child`); inactive tabs are hidden with `set_visible(false)`; closing
+  a tab drops its webview, which removes it from the window.
+- **Chrome as HTML** — the tab strip and toolbar are ordinary HTML/CSS/JS in a
+  dedicated webview: no extra binary size, automatic theme and DPI handling.
+- **Panel overlay** — one lazily created webview hosts settings, bookmarks or
+  downloads; it is destroyed when closed so no web process is kept alive.
+- **Lazy restore** — tabs restored from `session.json` stay hidden and empty
+  until first activation: no page load and no network until you pick them.
+- **Loading watchdog** — a 15 s timer clears the loading indicator when a
+  navigation never commits (DNS or TLS failures produce no load events).
+- **State push caching** — the chrome receives one JSON blob; identical blobs
+  are not re-sent until the chrome page reports ready after a reload.
+- **Icon without assets** — `scripts/make-icon.py` draws the icon with signed
+  distance fields and writes raw RGBA (embedded with `include_bytes!`) or PNGs
+  for the macOS iconset.
+
+---
+
+## Testing
+
+```sh
+cargo test --workspace                    # 80 unit tests
+cargo clippy --workspace --all-targets
+cargo fmt --check
+```
+
+End-to-end smoke test (`--smoke`) drives the real UI through DOM clicks and IPC:
+loads a URL, probes the chrome state and the page viewport, clicks the "new
+tab" button, checks that a second tab appears, closes it, and verifies the
+original tab is active again.
+
+```sh
+./target/release/rondone --smoke http://localhost:8000/
+# SMOKE OK url=http://localhost:8000/ title="Rondone Test Page" content=1200x605 tabs=1 elapsed_ms=812
+```
+
+Exit code `0` on success; `1` on timeout, state-sync mismatch or tab bookkeeping
+failure.
+
+The Windows-specific code (`windows_subsystem`, console attach) is type-checked
+locally with `cargo check --release --target x86_64-pc-windows-msvc` and built
+on the Windows runner in CI.
+
+---
 
 ## Known limitations
 
-- One window; no tab reordering or tab dragging
-- Downloads panel has no progress indicator and only covers the current
-  session (files stay in `~/Downloads`)
+- One window per process; no tab reordering, dragging or tear-off
+- No autofill, password manager or extensions
 - Bookmarks panel only opens/removes entries (no search, rename or folders)
-- No autofill or password manager
+- Downloads panel has no progress indicator and covers the current session only
 - On Linux only X11/XWayland is supported (wry child webviews)
-- On Windows the release build uses the GUI subsystem (no console window);
-  `console.rs` attaches to the parent console for CLI modes or redirects
-  stdio to `NUL`. This is type-checked with `cargo check --release --target
-  x86_64-pc-windows-msvc` but has not been run on Windows yet.
-- arm64 builds of the macOS bundle are cross-compiled: CI will run them
+- The Apple Silicon slice of the universal bundle is cross-compiled on Intel
+  hardware and exercised only by the CI build, not by an interactive session
+
+## Roadmap
+
+- History panel with search
+- Download progress and persisted download list
+- Address bar suggestions from history and bookmarks
+- Tabs: session-wide closed-tab stack, middle-click close
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR run:
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
 ## License
 
