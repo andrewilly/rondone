@@ -349,11 +349,12 @@ mod tests {
         vault.add("https://example.com", "ada", "pw");
         let sealed = seal(&vault, &KEY).unwrap();
         let mut envelope: serde_json::Value = serde_json::from_str(&sealed).unwrap();
-        let data = envelope["data"].as_str().unwrap().to_string();
-        let mut bytes = data.into_bytes();
-        let last = bytes.len() - 2;
-        bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
-        envelope["data"] = serde_json::Value::String(String::from_utf8(bytes).unwrap());
+        // Flip one bit in the middle of the ciphertext bytes (deterministic:
+        // changing base64 characters can hit padding-only bits).
+        let mut bytes = B64.decode(envelope["data"].as_str().unwrap()).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        envelope["data"] = serde_json::Value::String(B64.encode(&bytes));
         let tampered = envelope.to_string();
         assert_eq!(open(&tampered, &KEY), Err(VaultError::Crypto));
     }
