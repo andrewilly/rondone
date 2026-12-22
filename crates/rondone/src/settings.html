@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Rondone settings</title>
+<style>
+  :root {
+    --bg: #f6f6f7;
+    --card: #ffffff;
+    --fg: #1b1d21;
+    --muted: #6b7280;
+    --border: #d5d8de;
+    --field: #ffffff;
+    --accent: #2f6fed;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181b;
+      --card: #22242a;
+      --fg: #e9ebef;
+      --muted: #9aa1ab;
+      --border: #3a3e45;
+      --field: #2a2d32;
+      --accent: #6b9bff;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { display: flex; justify-content: center; padding: 48px 24px; }
+  .card {
+    width: 100%;
+    max-width: 520px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px 24px 20px;
+  }
+  h1 { margin: 0 0 18px; font-size: 18px; font-weight: 600; }
+  .field { margin-bottom: 16px; }
+  label { display: block; margin-bottom: 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  input, select {
+    width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--field);
+    color: var(--fg);
+    font: inherit;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  .hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+  button {
+    height: 32px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    cursor: default;
+  }
+  button.primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    button.primary { color: #10131a; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <form class="card" id="form" autocomplete="off">
+    <h1>Rondone settings</h1>
+    <div class="field">
+      <label for="engine">Search engine</label>
+      <select id="engine">
+        <option value="duckduckgo">DuckDuckGo</option>
+        <option value="google">Google</option>
+        <option value="bing">Bing</option>
+        <option value="brave">Brave</option>
+        <option value="startpage">Startpage</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="home">Home page</label>
+      <input id="home" type="text" spellcheck="false" placeholder="about:blank">
+      <div class="hint">URL or search query opened by the Home button, e.g. <code>example.com</code></div>
+    </div>
+    <footer>
+      <button type="button" id="cancel">Cancel</button>
+      <button type="submit" class="primary">Save</button>
+    </footer>
+  </form>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  var form = document.getElementById('form');
+  var engine = document.getElementById('engine');
+  var home = document.getElementById('home');
+  var cancel = document.getElementById('cancel');
+
+  function send(message) {
+    try { window.ipc.postMessage(JSON.stringify(message)); } catch (_) {}
+  }
+
+  window.__rondoneSettings = {
+    load: function (settings) {
+      settings = settings || {};
+      var wanted = String(settings.search_engine || 'duckduckgo');
+      var known = false;
+      for (var i = 0; i < engine.options.length; i++) {
+        if (engine.options[i].value === wanted) known = true;
+      }
+      engine.value = known ? wanted : 'duckduckgo';
+      home.value = settings.home_url || '';
+    }
+  };
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    send({
+      action: 'settings_save',
+      value: JSON.stringify({
+        home_url: home.value.trim(),
+        search_engine: engine.value
+      })
+    });
+  });
+
+  cancel.addEventListener('click', function () {
+    send({ action: 'settings_close' });
+  });
+
+  window.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      send({ action: 'settings_close' });
+    }
+  });
+
+  send({ action: 'ready' });
+})();
+</script>
+</body>
+</html>

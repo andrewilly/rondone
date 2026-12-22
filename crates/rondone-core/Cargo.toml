@@ -1,0 +1,12 @@
+[package]
+name = "rondone-core"
+description = "Engine-independent logic for Rondone: URL resolution, settings, history."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }

@@ -1,0 +1,22 @@
+[package]
+name = "rondone"
+description = "Rondone: the smallest, fastest cross-platform web browser shell."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rondone"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+x11-dl = "2"
+
+[dependencies]
+rondone-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+winit = { workspace = true }
+wry = { workspace = true }

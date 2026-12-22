@@ -1,0 +1,1135 @@
+//! Window, webviews and event handling for Rondone.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rondone_core::settings::DEFAULT_HOME;
+use rondone_core::{display_label, resolve_input, History, SearchEngine, Settings};
+use serde::{Deserialize, Serialize};
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{Rect, WebView, WebViewBuilder};
+
+use crate::chrome::{CHROME_HTML, SETTINGS_HTML};
+use crate::cli::Cli;
+use crate::shortcuts::content_init_script;
+use crate::smoke::{self, Smoke};
+
+/// Height of the toolbar row, in logical pixels.
+pub const TOOLBAR_HEIGHT: f64 = 40.0;
+/// Height of the tab strip row, in logical pixels.
+pub const TAB_BAR_HEIGHT: f64 = 32.0;
+/// Total height reserved for Rondone's own chrome (tab strip + toolbar).
+pub const CHROME_HEIGHT: f64 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
+
+const DEFAULT_WIDTH: f64 = 1200.0;
+const DEFAULT_HEIGHT: f64 = 800.0;
+const MIN_WIDTH: f64 = 480.0;
+const MIN_HEIGHT: f64 = 320.0;
+
+/// How long an explicitly requested navigation may take to commit before the
+/// loading indicator is cleared (covers DNS/TLS failures, for which WebKit
+/// never reports a commit).
+const LOAD_COMMIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub type TabId = u64;
+
+/// Message sent from the chrome, the settings overlay or a page through the
+/// IPC bridge.
+#[derive(Debug, Clone, Deserialize)]
+struct IpcMessage {
+    action: String,
+    #[serde(default)]
+    value: String,
+    /// Session token attached by the injected page script.
+    #[serde(default)]
+    token: String,
+}
+
+/// Payload sent by the settings overlay when the user saves.
+#[derive(Debug, Clone, Deserialize)]
+struct SettingsPayload {
+    home_url: String,
+    search_engine: String,
+}
+
+impl SettingsPayload {
+    /// Merge user input over the current settings: an empty home page resets
+    /// to the default, an unknown search engine keeps the current one.
+    fn apply(&self, current: &Settings) -> Settings {
+        let engine = SearchEngine::from_id(&self.search_engine).unwrap_or(current.search_engine);
+        let home = self.home_url.trim();
+        Settings {
+            home_url: if home.is_empty() {
+                DEFAULT_HOME.to_string()
+            } else {
+                home.to_string()
+            },
+            search_engine: engine,
+        }
+    }
+}
+
+/// Actions a web page is allowed to trigger (keyboard shortcuts and
+/// `target="_blank"`). Anything else is ignored.
+const CONTENT_ACTIONS: [&str; 6] = [
+    "focus_address",
+    "reload",
+    "back",
+    "forward",
+    "close_tab",
+    "new_tab",
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabView {
+    id: TabId,
+    title: String,
+    url: String,
+    loading: bool,
+}
+
+/// State rendered by the browser chrome.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChromeView {
+    tabs: Vec<TabView>,
+    active_id: TabId,
+    url: String,
+    title: String,
+    loading: bool,
+    can_back: bool,
+    can_forward: bool,
+}
+
+/// Events delivered to the winit event loop from webview callbacks.
+#[derive(Debug, Clone)]
+pub enum UserEvent {
+    ChromeIpc(String),
+    OverlayIpc(String),
+    ContentIpc { tab: TabId, raw: String },
+    TitleChanged { tab: TabId, title: String },
+    LoadStarted { tab: TabId, url: String },
+    LoadFinished { tab: TabId, url: String },
+    SmokeTick,
+    SmokeChromeProbe(String),
+    SmokeContentProbe(String),
+    SmokeTimeout,
+}
+
+struct Tab {
+    id: TabId,
+    webview: WebView,
+    url: String,
+    title: String,
+    loading: bool,
+    can_back: bool,
+    can_forward: bool,
+}
+
+impl Tab {
+    /// Title shown in the tab strip and window title bar.
+    fn label(&self) -> String {
+        if self.title.is_empty() {
+            display_label(&self.url)
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+pub struct App {
+    proxy: EventLoopProxy<UserEvent>,
+    settings: Settings,
+    settings_path: PathBuf,
+    history: History,
+    history_path: PathBuf,
+    persist: bool,
+    initial_url: String,
+    content_token: String,
+    smoke: Option<Smoke>,
+    exit_code: u8,
+    verbose: bool,
+    window: Option<Arc<Window>>,
+    chrome: Option<WebView>,
+    overlay: Option<WebView>,
+    overlay_open: bool,
+    tabs: Vec<Tab>,
+    active: Option<TabId>,
+    next_tab_id: TabId,
+    /// Wall-clock instant after which a navigation that never committed is
+    /// considered failed. Only armed for navigations requested by the shell.
+    loading_deadline: Option<Instant>,
+}
+
+/// Entry point used by `main`: builds the event loop and runs the app.
+/// Returns the process exit code.
+pub fn run(cli: &Cli) -> u8 {
+    let smoke = cli.smoke;
+    let config_dir = rondone_core::config_dir();
+    let settings_path = config_dir.join("settings.json");
+    let history_path = config_dir.join("history.json");
+    let settings = Settings::load(&settings_path);
+    let history = if smoke {
+        History::default()
+    } else {
+        History::load(&history_path, rondone_core::history::DEFAULT_LIMIT)
+    };
+
+    let requested = cli.url.clone().unwrap_or_else(|| settings.home_url.clone());
+    let initial_url = resolve_input(&requested, settings.search_engine)
+        .unwrap_or_else(|| "about:blank".to_string());
+
+    if let Err(err) = init_platform() {
+        eprintln!("rondone: {err}");
+        return 1;
+    }
+
+    let event_loop = match build_event_loop() {
+        Ok(event_loop) => event_loop,
+        Err(err) => {
+            eprintln!("rondone: cannot start the event loop: {err}");
+            return 1;
+        }
+    };
+    let proxy = event_loop.create_proxy();
+
+    let smoke_run = smoke.then(|| Smoke::new(Instant::now(), cli.smoke_timeout));
+
+    if smoke {
+        let timeout = cli.smoke_timeout;
+        let timeout_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(timeout);
+            let _ = timeout_proxy.send_event(UserEvent::SmokeTimeout);
+        });
+    }
+
+    let mut app = App {
+        proxy,
+        settings,
+        settings_path,
+        history,
+        history_path,
+        persist: !smoke,
+        initial_url,
+        content_token: session_token(),
+        smoke: smoke_run,
+        exit_code: 0,
+        verbose: smoke || std::env::var_os("RONDONE_LOG").is_some(),
+        window: None,
+        chrome: None,
+        overlay: None,
+        overlay_open: false,
+        tabs: Vec::new(),
+        active: None,
+        next_tab_id: 1,
+        loading_deadline: None,
+    };
+
+    if let Err(err) = event_loop.run_app(&mut app) {
+        eprintln!("rondone: event loop error: {err}");
+        return 1;
+    }
+    app.exit_code
+}
+
+fn build_event_loop() -> Result<EventLoop<UserEvent>, winit::error::EventLoopError> {
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Regular);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // wry's child webviews are X11 windows on Linux. Forcing the X11 backend
+        // keeps the app working under Wayland sessions through XWayland.
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
+    builder.build()
+}
+
+/// One-time platform setup that must run before any webview is created.
+#[cfg(target_os = "linux")]
+fn init_platform() -> Result<(), String> {
+    gtk::init().map_err(|err| format!("cannot initialize GTK: {err}"))?;
+    // WebKitGTK can raise harmless BadWindow errors while views are resized.
+    winit::platform::x11::register_xlib_error_hook(Box::new(|_, error| {
+        let error = error as *mut x11_dl::xlib::XErrorEvent;
+        unsafe { (*error).error_code == 170 }
+    }));
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn init_platform() -> Result<(), String> {
+    Ok(())
+}
+
+/// Split the window area into the chrome (tab strip + toolbar) and the page.
+pub fn layout_bounds(size: PhysicalSize<u32>, scale_factor: f64) -> (Rect, Rect) {
+    let scale = if scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let width = (size.width as f64 / scale).max(1.0);
+    let height = (size.height as f64 / scale).max(1.0);
+    let chrome_height = CHROME_HEIGHT.min(height);
+
+    let chrome = Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(width, chrome_height).into(),
+    };
+    let content = Rect {
+        position: LogicalPosition::new(0.0, chrome_height).into(),
+        size: LogicalSize::new(width, (height - chrome_height).max(1.0)).into(),
+    };
+    (chrome, content)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Random per-process token that authenticates messages from the injected
+/// page script (pages can reach `window.ipc`, but not this closure value).
+fn session_token() -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    format!("{:016x}", hasher.finish())
+}
+
+impl App {
+    fn log(&self, args: std::fmt::Arguments<'_>) {
+        if self.verbose {
+            eprintln!("[rondone] {args}");
+        }
+    }
+
+    fn arm_loading_deadline(&mut self) {
+        self.loading_deadline = Some(Instant::now() + LOAD_COMMIT_TIMEOUT);
+    }
+
+    fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        let id = self.active?;
+        self.tab_index(id)
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.active_index().map(|index| &self.tabs[index])
+    }
+
+    fn content_bounds(&self) -> Option<Rect> {
+        let window = self.window.as_ref()?;
+        Some(layout_bounds(window.inner_size(), window.scale_factor()).1)
+    }
+
+    fn create_ui(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let attributes = Window::default_attributes()
+            .with_title("Rondone")
+            .with_inner_size(winit::dpi::LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+        let window = Arc::new(event_loop.create_window(attributes)?);
+
+        let (chrome_bounds, _) = layout_bounds(window.inner_size(), window.scale_factor());
+
+        let chrome_proxy = self.proxy.clone();
+        let chrome = WebViewBuilder::new()
+            .with_html(CHROME_HTML)
+            .with_bounds(chrome_bounds)
+            .with_ipc_handler(move |request| {
+                let _ = chrome_proxy.send_event(UserEvent::ChromeIpc(request.body().clone()));
+            })
+            // `build` would replace the window content view and detach the other
+            // webviews: every view is added as a child instead.
+            .build_as_child(window.as_ref())?;
+
+        self.window = Some(window);
+        self.chrome = Some(chrome);
+
+        let initial_url = self.initial_url.clone();
+        self.create_tab(&initial_url, true)?;
+        self.arm_loading_deadline();
+
+        self.log(format_args!("ui ready, initial url={initial_url}"));
+        Ok(())
+    }
+
+    fn create_tab(
+        &mut self,
+        url: &str,
+        activate: bool,
+    ) -> Result<TabId, Box<dyn std::error::Error>> {
+        let window = self
+            .window
+            .clone()
+            .ok_or("cannot create a tab before the window")?;
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let (_, content_bounds) = layout_bounds(window.inner_size(), window.scale_factor());
+
+        let ipc_proxy = self.proxy.clone();
+        let title_proxy = self.proxy.clone();
+        let load_proxy = self.proxy.clone();
+        let webview = WebViewBuilder::new()
+            .with_url(url)
+            .with_bounds(content_bounds)
+            .with_visible(activate)
+            .with_initialization_script(content_init_script(&self.content_token))
+            .with_ipc_handler(move |request| {
+                let _ = ipc_proxy.send_event(UserEvent::ContentIpc {
+                    tab: id,
+                    raw: request.body().clone(),
+                });
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_proxy.send_event(UserEvent::TitleChanged { tab: id, title });
+            })
+            .with_on_page_load_handler(move |event, url| {
+                let event = match event {
+                    wry::PageLoadEvent::Started => UserEvent::LoadStarted { tab: id, url },
+                    wry::PageLoadEvent::Finished => UserEvent::LoadFinished { tab: id, url },
+                };
+                let _ = load_proxy.send_event(event);
+            })
+            .build_as_child(window.as_ref())?;
+
+        self.tabs.push(Tab {
+            id,
+            webview,
+            url: url.to_string(),
+            title: String::new(),
+            loading: true,
+            can_back: false,
+            can_forward: false,
+        });
+        self.log(format_args!("tab {id} created url={url}"));
+
+        if activate {
+            self.activate(id);
+        }
+        Ok(id)
+    }
+
+    fn activate(&mut self, id: TabId) {
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let _ = tab.webview.set_visible(i == index);
+        }
+        self.active = Some(id);
+        self.hide_overlay();
+        self.focus_content();
+        self.apply_window_title();
+        self.push_state();
+    }
+
+    fn close_tab(&mut self, event_loop: &ActiveEventLoop, id: TabId) {
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        let was_active = self.active == Some(id);
+        // Dropping the webview removes it from the window.
+        self.tabs.remove(index);
+        self.log(format_args!("tab {id} closed"));
+        if self.tabs.is_empty() {
+            event_loop.exit();
+            return;
+        }
+        if was_active {
+            let next = index.min(self.tabs.len() - 1);
+            let next_id = self.tabs[next].id;
+            self.activate(next_id);
+        } else {
+            self.push_state();
+        }
+    }
+
+    fn new_tab(&mut self, url: Option<String>) {
+        let url = url.unwrap_or_else(|| "about:blank".to_string());
+        match self.create_tab(&url, true) {
+            Ok(_) => {
+                if url == "about:blank" {
+                    self.focus_address();
+                }
+            }
+            Err(err) => eprintln!("rondone: cannot create tab: {err}"),
+        }
+    }
+
+    fn load_in_active(&mut self, url: &str) {
+        if let Some(index) = self.active_index() {
+            if let Err(err) = self.tabs[index].webview.load_url(url) {
+                eprintln!("rondone: cannot load {url}: {err}");
+            }
+            self.tabs[index].url = url.to_string();
+            self.tabs[index].loading = true;
+        }
+        self.focus_content();
+        self.arm_loading_deadline();
+        self.push_state();
+    }
+
+    fn go_home(&mut self) {
+        let home = resolve_input(&self.settings.home_url, self.settings.search_engine)
+            .unwrap_or_else(|| "about:blank".to_string());
+        self.load_in_active(&home);
+    }
+
+    fn focus_address(&self) {
+        if let Some(chrome) = &self.chrome {
+            let _ = chrome.focus();
+            let _ = chrome.evaluate_script("window.__rondone && window.__rondone.focusAddress()");
+        }
+    }
+
+    fn focus_content(&self) {
+        if let Some(index) = self.active_index() {
+            let _ = self.tabs[index].webview.focus();
+        }
+        // Leaving the address bar focused in the chrome document would make it
+        // keep showing a stale (full) URL after a tab switch.
+        if let Some(chrome) = &self.chrome {
+            let _ = chrome.evaluate_script("window.__rondone && window.__rondone.blurAddress()");
+        }
+    }
+
+    fn apply_window_title(&self) {
+        let Some(window) = &self.window else { return };
+        match self.active_tab().map(|tab| tab.title.as_str()) {
+            Some(title) if !title.is_empty() => {
+                window.set_title(&format!("{title} \u{2014} Rondone"));
+            }
+            _ => window.set_title("Rondone"),
+        }
+    }
+
+    fn chrome_view(&self) -> ChromeView {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| TabView {
+                id: tab.id,
+                title: tab.label(),
+                url: tab.url.clone(),
+                loading: tab.loading,
+            })
+            .collect();
+        let active = self.active_tab();
+        ChromeView {
+            tabs,
+            active_id: self.active.unwrap_or(0),
+            url: active.map(|tab| tab.url.clone()).unwrap_or_default(),
+            title: active.map(|tab| tab.title.clone()).unwrap_or_default(),
+            loading: active.map(|tab| tab.loading).unwrap_or(false),
+            can_back: active.map(|tab| tab.can_back).unwrap_or(false),
+            can_forward: active.map(|tab| tab.can_forward).unwrap_or(false),
+        }
+    }
+
+    fn push_state(&self) {
+        let Some(chrome) = &self.chrome else { return };
+        if let Ok(json) = serde_json::to_string(&self.chrome_view()) {
+            let script = format!("window.__rondone && window.__rondone.update({json})");
+            let _ = chrome.evaluate_script(&script);
+        }
+    }
+
+    fn refresh_navigation_state(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let can_back = tab.webview.can_go_back().unwrap_or(false);
+        let can_forward = tab.webview.can_go_forward().unwrap_or(false);
+        let tab = &mut self.tabs[index];
+        tab.can_back = can_back;
+        tab.can_forward = can_forward;
+    }
+
+    fn record_history(&mut self, url: &str, title: &str) {
+        if !self.persist {
+            return;
+        }
+        if self.history.record(url, title, unix_now()) {
+            if let Err(err) = self.history.save(&self.history_path) {
+                eprintln!("rondone: cannot save history: {err}");
+            }
+        }
+    }
+
+    fn ensure_overlay(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.overlay.is_some() {
+            return Ok(());
+        }
+        let window = self
+            .window
+            .clone()
+            .ok_or("cannot open settings before the window")?;
+        let (_, content_bounds) = layout_bounds(window.inner_size(), window.scale_factor());
+        let proxy = self.proxy.clone();
+        let overlay = WebViewBuilder::new()
+            .with_html(SETTINGS_HTML)
+            .with_bounds(content_bounds)
+            .with_ipc_handler(move |request| {
+                let _ = proxy.send_event(UserEvent::OverlayIpc(request.body().clone()));
+            })
+            .build_as_child(window.as_ref())?;
+        self.overlay = Some(overlay);
+        Ok(())
+    }
+
+    fn open_settings(&mut self) {
+        if let Err(err) = self.ensure_overlay() {
+            eprintln!("rondone: cannot open settings: {err}");
+            return;
+        }
+        self.overlay_open = true;
+        if let Some(overlay) = &self.overlay {
+            if let Some(bounds) = self.content_bounds() {
+                let _ = overlay.set_bounds(bounds);
+            }
+            let _ = overlay.set_visible(true);
+            let _ = overlay.focus();
+        }
+        self.push_settings_to_overlay();
+        self.log(format_args!("settings opened"));
+    }
+
+    fn hide_overlay(&mut self) {
+        if !self.overlay_open {
+            return;
+        }
+        self.overlay_open = false;
+        if let Some(overlay) = &self.overlay {
+            let _ = overlay.set_visible(false);
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        if self.overlay_open {
+            self.hide_overlay();
+            self.focus_content();
+            self.log(format_args!("settings closed"));
+        }
+    }
+
+    fn push_settings_to_overlay(&self) {
+        let Some(overlay) = &self.overlay else { return };
+        if let Ok(json) = serde_json::to_string(&self.settings) {
+            let script =
+                format!("window.__rondoneSettings && window.__rondoneSettings.load({json})");
+            let _ = overlay.evaluate_script(&script);
+        }
+    }
+
+    fn save_settings(&mut self, value: &str) {
+        let payload: SettingsPayload = match serde_json::from_str(value) {
+            Ok(payload) => payload,
+            Err(err) => {
+                eprintln!("rondone: invalid settings payload: {err}");
+                return;
+            }
+        };
+        self.settings = payload.apply(&self.settings);
+        if let Err(err) = self.settings.save(&self.settings_path) {
+            eprintln!("rondone: cannot save settings: {err}");
+        }
+        self.log(format_args!("settings saved: {:?}", self.settings));
+    }
+
+    fn handle_chrome_ipc(&mut self, event_loop: &ActiveEventLoop, raw: &str) {
+        let Ok(message) = serde_json::from_str::<IpcMessage>(raw) else {
+            return;
+        };
+        self.log(format_args!("ipc from=chrome action={}", message.action));
+
+        match message.action.as_str() {
+            "ready" => {
+                self.push_state();
+                let blank = self
+                    .active_tab()
+                    .map(|tab| tab.url == "about:blank")
+                    .unwrap_or(false);
+                if blank && self.smoke.is_none() {
+                    self.focus_address();
+                }
+            }
+            "navigate" => {
+                if let Some(url) = resolve_input(&message.value, self.settings.search_engine) {
+                    self.load_in_active(&url);
+                }
+            }
+            "back" => {
+                if let Some(index) = self.active_index() {
+                    let _ = self.tabs[index].webview.go_back();
+                }
+                self.focus_content();
+            }
+            "forward" => {
+                if let Some(index) = self.active_index() {
+                    let _ = self.tabs[index].webview.go_forward();
+                }
+                self.focus_content();
+            }
+            "reload" => {
+                if let Some(index) = self.active_index() {
+                    let _ = self.tabs[index].webview.reload();
+                }
+                self.arm_loading_deadline();
+                self.focus_content();
+            }
+            "home" => self.go_home(),
+            "new_tab" => self.new_tab(None),
+            "close_tab" => {
+                let id = message
+                    .value
+                    .trim()
+                    .parse::<TabId>()
+                    .ok()
+                    .or(self.active)
+                    .unwrap_or(0);
+                self.close_tab(event_loop, id);
+            }
+            "select_tab" => {
+                if let Ok(id) = message.value.trim().parse::<TabId>() {
+                    self.activate(id);
+                }
+            }
+            "focus_address" => self.focus_address(),
+            "open_settings" => self.open_settings(),
+            _ => {}
+        }
+    }
+
+    fn handle_content_ipc(&mut self, event_loop: &ActiveEventLoop, raw: &str) {
+        let Ok(message) = serde_json::from_str::<IpcMessage>(raw) else {
+            return;
+        };
+        self.log(format_args!("ipc from=content action={}", message.action));
+
+        // A web page can call `window.ipc` too: only accept the injected
+        // shortcut script, identified by the per-session token.
+        if message.token != self.content_token
+            || !CONTENT_ACTIONS.contains(&message.action.as_str())
+        {
+            self.log(format_args!("ignored untrusted content ipc"));
+            return;
+        }
+
+        match message.action.as_str() {
+            "focus_address" => self.focus_address(),
+            "reload" => {
+                if let Some(index) = self.active_index() {
+                    let _ = self.tabs[index].webview.reload();
+                }
+                self.arm_loading_deadline();
+                self.focus_content();
+            }
+            "back" => {
+                if let Some(index) = self.active_index() {
+                    let _ = self.tabs[index].webview.go_back();
+                }
+                self.focus_content();
+            }
+            "forward" => {
+                if let Some(index) = self.active_index() {
+                    let _ = self.tabs[index].webview.go_forward();
+                }
+                self.focus_content();
+            }
+            "close_tab" => {
+                if let Some(id) = self.active {
+                    self.close_tab(event_loop, id);
+                }
+            }
+            "new_tab" => {
+                let url = if message.value.trim().is_empty() {
+                    None
+                } else {
+                    resolve_input(&message.value, self.settings.search_engine)
+                };
+                self.new_tab(url);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_overlay_ipc(&mut self, raw: &str) {
+        let Ok(message) = serde_json::from_str::<IpcMessage>(raw) else {
+            return;
+        };
+        self.log(format_args!("ipc from=overlay action={}", message.action));
+
+        match message.action.as_str() {
+            "ready" if self.overlay_open => self.push_settings_to_overlay(),
+            "settings_save" => {
+                self.save_settings(&message.value);
+                self.close_overlay();
+            }
+            "settings_close" => self.close_overlay(),
+            _ => {}
+        }
+    }
+
+    fn relayout(&mut self, size: PhysicalSize<u32>) {
+        let Some(window) = &self.window else { return };
+        let (chrome_bounds, content_bounds) = layout_bounds(size, window.scale_factor());
+        if let Some(chrome) = &self.chrome {
+            let _ = chrome.set_bounds(chrome_bounds);
+        }
+        for tab in &self.tabs {
+            let _ = tab.webview.set_bounds(content_bounds);
+        }
+        if let Some(overlay) = &self.overlay {
+            let _ = overlay.set_bounds(content_bounds);
+        }
+    }
+
+    fn schedule_smoke_tick(&self, delay: Duration) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = proxy.send_event(UserEvent::SmokeTick);
+        });
+    }
+
+    fn eval_chrome_probe(&self) {
+        let Some(chrome) = &self.chrome else { return };
+        let proxy = self.proxy.clone();
+        let sent = chrome
+            .evaluate_script_with_callback(smoke::CHROME_PROBE_JS, move |value| {
+                let _ = proxy.send_event(UserEvent::SmokeChromeProbe(value));
+            })
+            .is_ok();
+        if !sent {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::SmokeChromeProbe(String::new()));
+        }
+    }
+
+    fn eval_content_probe(&self) {
+        let Some(index) = self.active_index() else {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::SmokeContentProbe(String::new()));
+            return;
+        };
+        let proxy = self.proxy.clone();
+        let sent = self.tabs[index]
+            .webview
+            .evaluate_script_with_callback(smoke::CONTENT_PROBE_JS, move |value| {
+                let _ = proxy.send_event(UserEvent::SmokeContentProbe(value));
+            })
+            .is_ok();
+        if !sent {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::SmokeContentProbe(String::new()));
+        }
+    }
+
+    fn finish_smoke(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        result: Result<smoke::Report, String>,
+    ) {
+        match result {
+            Ok(report) => {
+                let title = self
+                    .active_tab()
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_default();
+                eprintln!("[rondone] smoke: url={}", report.url);
+                eprintln!("[rondone] smoke: title={title}");
+                eprintln!("[rondone] smoke: content viewport={}", report.content);
+                println!(
+                    "SMOKE OK url={} title={:?} content={} tabs={} elapsed_ms={}",
+                    report.url,
+                    title,
+                    report.content,
+                    self.tabs.len(),
+                    report.elapsed_ms
+                );
+            }
+            Err(reason) => {
+                eprintln!("[rondone] smoke: {reason}");
+                println!("SMOKE FAIL {reason}");
+                self.exit_code = 1;
+            }
+        }
+        event_loop.exit();
+    }
+
+    fn dispatch_smoke(&mut self, event_loop: &ActiveEventLoop, action: smoke::Action) {
+        use smoke::Action;
+        match action {
+            Action::None => {}
+            Action::ProbeMain => {
+                self.eval_chrome_probe();
+                self.eval_content_probe();
+            }
+            Action::ProbeChrome => self.eval_chrome_probe(),
+            Action::ClickNewTab => {
+                if let Some(chrome) = &self.chrome {
+                    let _ = chrome.evaluate_script(smoke::CLICK_NEW_TAB_JS);
+                }
+                self.schedule_smoke_tick(smoke::TICK_AFTER_CLICK);
+            }
+            Action::ClickCloseActiveTab => {
+                if let Some(chrome) = &self.chrome {
+                    let _ = chrome.evaluate_script(smoke::CLICK_CLOSE_ACTIVE_TAB_JS);
+                }
+                self.schedule_smoke_tick(smoke::TICK_AFTER_CLICK);
+            }
+            Action::Finished(result) => self.finish_smoke(event_loop, result),
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        if let Err(err) = self.create_ui(event_loop) {
+            eprintln!("rondone: failed to create the window: {err}");
+            self.exit_code = 1;
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => self.relayout(size),
+            _ => {}
+        }
+    }
+
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            if let Some(deadline) = self.loading_deadline {
+                if Instant::now() >= deadline {
+                    self.loading_deadline = None;
+                    for tab in &mut self.tabs {
+                        tab.loading = false;
+                    }
+                    self.push_state();
+                    self.log(format_args!("load did not commit within timeout"));
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+        match self.loading_deadline {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::ChromeIpc(raw) => self.handle_chrome_ipc(event_loop, &raw),
+            UserEvent::OverlayIpc(raw) => self.handle_overlay_ipc(&raw),
+            UserEvent::ContentIpc { tab, raw } => {
+                // Only the page the user is looking at may use shortcuts.
+                if self.active == Some(tab) {
+                    self.handle_content_ipc(event_loop, &raw);
+                }
+            }
+            UserEvent::TitleChanged { tab, title } => {
+                let Some(index) = self.tab_index(tab) else {
+                    return;
+                };
+                self.tabs[index].title = title.clone();
+                if self.active == Some(tab) {
+                    self.log(format_args!("title={title}"));
+                    self.apply_window_title();
+                }
+                self.push_state();
+                let url = self.tabs[index].url.clone();
+                self.record_history(&url, &title);
+            }
+            UserEvent::LoadStarted { tab, url } => {
+                self.log(format_args!("load started tab={tab} url={url}"));
+                self.loading_deadline = None;
+                let Some(index) = self.tab_index(tab) else {
+                    return;
+                };
+                self.tabs[index].loading = true;
+                self.tabs[index].url = url;
+                self.tabs[index].title.clear();
+                self.refresh_navigation_state(index);
+                if self.active == Some(tab) {
+                    self.apply_window_title();
+                }
+                self.push_state();
+            }
+            UserEvent::LoadFinished { tab, url } => {
+                self.log(format_args!("load finished tab={tab} url={url}"));
+                self.loading_deadline = None;
+                if let Some(index) = self.tab_index(tab) {
+                    self.tabs[index].loading = false;
+                    self.refresh_navigation_state(index);
+                    self.push_state();
+                    let title = self.tabs[index].title.clone();
+                    self.record_history(&url, &title);
+                }
+                let first_load = self
+                    .smoke
+                    .as_mut()
+                    .map(|smoke| smoke.on_load_finished(&url))
+                    .unwrap_or(false);
+                if first_load {
+                    self.schedule_smoke_tick(smoke::TICK_AFTER_LOAD);
+                }
+            }
+            UserEvent::SmokeTick => {
+                let action = match &mut self.smoke {
+                    Some(smoke) => smoke.on_tick(),
+                    None => smoke::Action::None,
+                };
+                self.dispatch_smoke(event_loop, action);
+            }
+            UserEvent::SmokeChromeProbe(value) => {
+                let action = match &mut self.smoke {
+                    Some(smoke) => smoke.on_chrome_probe(&value),
+                    None => smoke::Action::None,
+                };
+                self.dispatch_smoke(event_loop, action);
+            }
+            UserEvent::SmokeContentProbe(value) => {
+                let action = match &mut self.smoke {
+                    Some(smoke) => smoke.on_content_probe(&value),
+                    None => smoke::Action::None,
+                };
+                self.dispatch_smoke(event_loop, action);
+            }
+            UserEvent::SmokeTimeout => {
+                let outcome = self.smoke.as_mut().and_then(|smoke| smoke.on_timeout());
+                if let Some(result) = outcome {
+                    self.finish_smoke(event_loop, result);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logical(rect: &Rect) -> (f64, f64, f64, f64) {
+        let position = rect.position.to_logical::<f64>(1.0);
+        let size = rect.size.to_logical::<f64>(1.0);
+        (position.x, position.y, size.width, size.height)
+    }
+
+    #[test]
+    fn layout_splits_chrome_and_content() {
+        let (chrome, content) = layout_bounds(PhysicalSize::new(1200, 800), 1.0);
+        assert_eq!(logical(&chrome), (0.0, 0.0, 1200.0, 72.0));
+        assert_eq!(logical(&content), (0.0, 72.0, 1200.0, 728.0));
+    }
+
+    #[test]
+    fn layout_respects_scale_factor() {
+        let (chrome, content) = layout_bounds(PhysicalSize::new(2400, 1600), 2.0);
+        assert_eq!(logical(&chrome), (0.0, 0.0, 1200.0, 72.0));
+        assert_eq!(logical(&content), (0.0, 72.0, 1200.0, 728.0));
+    }
+
+    #[test]
+    fn layout_handles_tiny_windows() {
+        let (chrome, content) = layout_bounds(PhysicalSize::new(400, 20), 1.0);
+        assert_eq!(logical(&chrome).3, 20.0);
+        assert!(logical(&content).3 >= 1.0);
+    }
+
+    #[test]
+    fn layout_ignores_invalid_scale_factor() {
+        let (chrome, _) = layout_bounds(PhysicalSize::new(800, 600), 0.0);
+        assert_eq!(logical(&chrome).2, 800.0);
+    }
+
+    #[test]
+    fn session_tokens_are_fresh() {
+        let first = session_token();
+        let second = session_token();
+        assert_eq!(first.len(), 16);
+        assert_eq!(second.len(), 16);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn settings_payload_applies_known_values() {
+        let current = Settings::default();
+        let payload = SettingsPayload {
+            home_url: "  example.com ".into(),
+            search_engine: "brave".into(),
+        };
+        let next = payload.apply(&current);
+        assert_eq!(next.home_url, "example.com");
+        assert_eq!(next.search_engine, SearchEngine::Brave);
+    }
+
+    #[test]
+    fn settings_payload_falls_back_on_empty_or_unknown_values() {
+        let current = Settings {
+            home_url: "https://start.example".into(),
+            search_engine: SearchEngine::Bing,
+        };
+        let payload = SettingsPayload {
+            home_url: "   ".into(),
+            search_engine: "nope".into(),
+        };
+        let next = payload.apply(&current);
+        assert_eq!(next.home_url, DEFAULT_HOME);
+        assert_eq!(next.search_engine, SearchEngine::Bing);
+    }
+
+    #[test]
+    fn init_script_carries_the_token() {
+        let script = content_init_script("deadbeefcafebabe");
+        assert!(script.contains("'deadbeefcafebabe'"));
+        assert!(!script.contains("__RONDONE_TOKEN__"));
+    }
+}

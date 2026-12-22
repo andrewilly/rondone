@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/rondone-core", "crates/rondone"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+rondone-core = { path = "crates/rondone-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+winit = "0.30"
+wry = "0.58"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

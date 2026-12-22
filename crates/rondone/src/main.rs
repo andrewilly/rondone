@@ -1,0 +1,32 @@
+//! Rondone — the smallest, fastest cross-platform web browser shell.
+
+mod app;
+mod chrome;
+mod cli;
+mod shortcuts;
+mod smoke;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match cli::parse(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("rondone: {err}\n");
+            eprint!("{}", cli::usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    if cli.help {
+        print!("{}", cli::usage());
+        return ExitCode::SUCCESS;
+    }
+    if cli.version {
+        println!("rondone {}", cli::VERSION);
+        return ExitCode::SUCCESS;
+    }
+
+    ExitCode::from(app::run(&cli))
+}
