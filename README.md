@@ -12,14 +12,14 @@ with no bundled engine to download or update.
 
 ## Status
 
-Version 0.4.0:
+Version 0.5.0:
 
 - Minimal, theme-aware browser chrome (light/dark follows the system)
 - Tabs: tab strip with new / select / close, per-tab history navigation state;
   `target="_blank"` links and `window.open` open in a new tab
-- Session restore: open tabs are saved to `session.json`; on restart the first
-  tab loads and the others stay blank and hidden until you pick them (no page
-  load, no network)
+- Session restore: open tabs and window geometry (size, maximized) are saved to
+  `session.json`; on restart the first tab loads and the others stay blank and
+  hidden until you pick them (no page load, no network)
 - Address bar: accepts URLs, bare host names (`example.com`), `localhost`
   addresses, and search queries
 - Back / Forward / Reload / Home, Fullscreen (`F11` / `Ctrl+Cmd+F`)
@@ -41,7 +41,7 @@ Version 0.4.0:
 
 | Metric | Value |
 |---|---|
-| Release binary (macOS x86_64, LTO + strip) | 857 KB |
+| Release binary (macOS x86_64, LTO + strip) | 861 KB |
 | Universal `.app` bundle (x86_64 + arm64, with icon) | 1.8 MB |
 | Clean build from scratch (4 cores) | ~3 min |
 
@@ -112,7 +112,7 @@ bookkeeping failure.
 |---|---|
 | `settings.json` | macOS `~/Library/Application Support/rondone/` · Windows `%APPDATA%\rondone\` · Linux `$XDG_CONFIG_HOME/rondone/` (or `~/.config/rondone/`) |
 | `history.json` | same directory |
-| `session.json` | same directory — URLs of the open tabs (max 16), restored on the next launch |
+| `session.json` | same directory — URLs of the open tabs (max 16) and window size/maximized state, restored on the next launch |
 | `bookmarks.json` | same directory — bookmarks (max 500), toggled with the star or `Cmd/Ctrl + D` |
 
 `settings.json` is written by the settings overlay (sliders button in the
@@ -162,7 +162,9 @@ Design notes:
 - A 15 s watchdog clears the loading indicator when a navigation never commits
   (DNS or TLS failures produce no load events in WebKit-based engines).
 - Restored tabs are created hidden and empty with a pending URL and only load
-  when first activated; the settings overlay webview is dropped when closed.
+  when first activated; the panel overlay webview is dropped when closed.
+  Window size and maximized state are stored in `session.json` (clamped in
+  `rondone-core`) and restored before the first tab is created.
   Idle footprint stays that of a single open page (measured: 86.7 MB RSS with
   three restored tabs vs 86.8 MB with one open page).
 - Downloads: the destination is always rebuilt inside the downloads directory
@@ -186,8 +188,10 @@ Design notes:
 - Bookmarks panel only opens/removes entries (no search, rename or folders)
 - No autofill or password manager
 - On Linux only X11/XWayland is supported (wry child webviews)
-- On Windows the release binary opens a console window (GUI subsystem switch is
-  planned with the installer)
+- On Windows the release build uses the GUI subsystem (no console window);
+  `console.rs` attaches to the parent console for CLI modes or redirects
+  stdio to `NUL`. This is type-checked with `cargo check --release --target
+  x86_64-pc-windows-msvc` but has not been run on Windows yet.
 - arm64 builds of the macOS bundle are cross-compiled: CI will run them
 
 ## License
