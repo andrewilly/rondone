@@ -11,7 +11,7 @@ use rondone_core::settings::DEFAULT_HOME;
 use rondone_core::vault::{is_allowed_origin, MAX_PASSWORD_LEN, MAX_USERNAME_LEN};
 use rondone_core::{
     display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, Bookmarks,
-    History, SearchEngine, Session, Settings, Vault, WindowState,
+    History, SearchEngine, Session, Settings, Vault, WindowPosition, WindowState,
 };
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -22,7 +22,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{Rect, WebView, WebViewBuilder};
 
-use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, DOWNLOADS_HTML, SETTINGS_HTML};
+use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, CREDENTIALS_HTML, DOWNLOADS_HTML, SETTINGS_HTML};
 use crate::cli::Cli;
 use crate::icon;
 use crate::secrets;
@@ -112,6 +112,7 @@ enum OverlayKind {
     Settings,
     Bookmarks,
     Downloads,
+    Credentials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -439,6 +440,33 @@ fn remember_closed_tab(closed: &mut Vec<String>, url: &str) {
     }
 }
 
+/// Whether a saved window position overlaps a monitor enough to be usable.
+fn position_is_visible(
+    event_loop: &ActiveEventLoop,
+    pos: WindowPosition,
+    width: f64,
+    height: f64,
+) -> bool {
+    let left = pos.x as f64;
+    let top = pos.y as f64;
+    let right = left + width;
+    let bottom = top + height;
+    for monitor in event_loop.available_monitors() {
+        let area = monitor.position();
+        let size = monitor.size();
+        let mon_left = area.x as f64;
+        let mon_top = area.y as f64;
+        let mon_right = mon_left + size.width as f64;
+        let mon_bottom = mon_top + size.height as f64;
+        let overlap_w = right.min(mon_right) - left.max(mon_left);
+        let overlap_h = bottom.min(mon_bottom) - top.max(mon_top);
+        if overlap_w >= 100.0 && overlap_h >= 40.0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Load the sealed vault using the OS-stored key. A failure disables the
 /// feature for this session instead of overwriting the user's data.
 fn load_vault(
@@ -527,10 +555,16 @@ impl App {
             Some(state) => (state.width as f64, state.height as f64),
             None => (DEFAULT_WIDTH, DEFAULT_HEIGHT),
         };
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title("Rondone")
             .with_inner_size(winit::dpi::LogicalSize::new(width, height))
             .with_min_inner_size(winit::dpi::LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+        let saved_position = self.session.window.and_then(|state| state.position);
+        let restored_position =
+            saved_position.filter(|pos| position_is_visible(event_loop, *pos, width, height));
+        if let Some(pos) = restored_position {
+            attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(pos.x, pos.y));
+        }
         let window = Arc::new(event_loop.create_window(attributes)?);
         window.set_window_icon(icon::window_icon());
         if let Some(state) = self.session.window {
@@ -538,8 +572,8 @@ impl App {
                 window.set_maximized(true);
             }
             self.log(format_args!(
-                "window geometry restored: {}x{} maximized={}",
-                state.width, state.height, state.maximized
+                "window geometry restored: {}x{} maximized={} position={:?}",
+                state.width, state.height, state.maximized, restored_position
             ));
         }
 
@@ -893,6 +927,7 @@ impl App {
             OverlayKind::Settings => SETTINGS_HTML,
             OverlayKind::Bookmarks => BOOKMARKS_HTML,
             OverlayKind::Downloads => DOWNLOADS_HTML,
+            OverlayKind::Credentials => CREDENTIALS_HTML,
         };
         let proxy = self.proxy.clone();
         let overlay = WebViewBuilder::new()
@@ -964,6 +999,28 @@ impl App {
                 if let Ok(json) = serde_json::to_string(&self.downloads) {
                     let script = format!(
                         "window.__rondoneDownloads && window.__rondoneDownloads.load({json})"
+                    );
+                    let _ = overlay.evaluate_script(&script);
+                }
+            }
+            Some(OverlayKind::Credentials) => {
+                // Only origins and usernames leave the vault, never passwords.
+                let items: Vec<serde_json::Value> = self
+                    .vault
+                    .as_ref()
+                    .map(|vault| {
+                        vault
+                            .list()
+                            .into_iter()
+                            .map(|(origin, username)| {
+                                serde_json::json!({ "origin": origin, "username": username })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Ok(json) = serde_json::to_string(&items) {
+                    let script = format!(
+                        "window.__rondoneCredentials && window.__rondoneCredentials.load({json})"
                     );
                     let _ = overlay.evaluate_script(&script);
                 }
@@ -1120,11 +1177,16 @@ impl App {
         let size = window.inner_size();
         let width = (size.width as f64 / scale).round().max(1.0) as u32;
         let height = (size.height as f64 / scale).round().max(1.0) as u32;
+        let position = window
+            .outer_position()
+            .ok()
+            .map(|pos| WindowPosition { x: pos.x, y: pos.y });
         Some(
             WindowState {
                 width,
                 height,
                 maximized: window.is_maximized(),
+                position,
             }
             .sanitized(),
         )
@@ -1152,12 +1214,38 @@ impl App {
         self.session = session;
     }
 
-    fn handle_credential_lookup(&mut self, tab: TabId, origin: &str) {
+    fn handle_credential_lookup(&mut self, tab: TabId, value: &str) {
+        #[derive(Deserialize)]
+        struct Lookup {
+            origin: String,
+            #[serde(default)]
+            username: String,
+        }
+        // Older callers sent the bare origin string; accept both shapes.
+        let lookup: Lookup = match serde_json::from_str(value) {
+            Ok(lookup) => lookup,
+            Err(_) => Lookup {
+                origin: value.to_string(),
+                username: String::new(),
+            },
+        };
+        let origin = lookup.origin.trim();
         if !is_allowed_origin(origin) {
             return;
         }
-        let Some(vault) = &self.vault else { return };
-        let Some((username, password)) = vault.lookup(origin) else {
+        let typed_user = lookup.username.trim();
+        let matched = {
+            let Some(vault) = &self.vault else { return };
+            if typed_user.is_empty() {
+                vault.lookup(origin)
+            } else {
+                // A username is already in the form: only fill when it matches
+                // a saved account (never mix two accounts).
+                vault.lookup_user(origin, typed_user)
+            }
+        };
+        let Some((username, password)) = matched.map(|(u, p)| (u.to_string(), p.to_string()))
+        else {
             return;
         };
         let payload = serde_json::json!({ "username": username, "password": password }).to_string();
@@ -1165,7 +1253,14 @@ impl App {
             let script = format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
             let _ = self.tabs[index].webview.evaluate_script(&script);
         }
-        self.log(format_args!("credential autofilled for {origin}"));
+        if let Some(vault) = &mut self.vault {
+            if vault.touch(origin, &username) {
+                self.save_vault();
+            }
+        }
+        self.log(format_args!(
+            "credential autofilled for {origin} as {username}"
+        ));
     }
 
     fn handle_credential_capture(&mut self, value: &str) {
@@ -1208,6 +1303,69 @@ impl App {
             self.log(format_args!("credential saved for {}", pending.origin));
         }
         self.push_state();
+    }
+
+    fn use_saved_credential(&mut self, value: &str) {
+        #[derive(Deserialize)]
+        struct Pick {
+            origin: String,
+            #[serde(default)]
+            username: String,
+        }
+        let Ok(pick) = serde_json::from_str::<Pick>(value) else {
+            return;
+        };
+        let origin = pick.origin.trim();
+        let username = pick.username.trim();
+        if !is_allowed_origin(origin) {
+            return;
+        }
+        let matched = {
+            let Some(vault) = &self.vault else { return };
+            vault
+                .lookup_user(origin, username)
+                .map(|(u, p)| (u.to_string(), p.to_string()))
+        };
+        let Some((username, password)) = matched else {
+            return;
+        };
+        if let Some(vault) = &mut self.vault {
+            vault.touch(origin, &username);
+            self.save_vault();
+        }
+        self.close_overlay();
+        if let Some(index) = self.active_index() {
+            let payload =
+                serde_json::json!({ "username": username, "password": password }).to_string();
+            let script = format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
+            let _ = self.tabs[index].webview.evaluate_script(&script);
+        }
+        self.log(format_args!("credential chosen for {origin}: {username}"));
+        self.push_state();
+    }
+
+    fn remove_saved_credential(&mut self, value: &str) {
+        #[derive(Deserialize)]
+        struct Pick {
+            origin: String,
+            #[serde(default)]
+            username: String,
+        }
+        let Ok(pick) = serde_json::from_str::<Pick>(value) else {
+            return;
+        };
+        let origin = pick.origin.trim();
+        let username = pick.username.trim();
+        let changed = match &mut self.vault {
+            Some(vault) => vault.remove(origin, Some(username)),
+            None => false,
+        };
+        if changed {
+            self.save_vault();
+            self.log(format_args!("credential removed for {origin}: {username}"));
+            self.push_overlay_data();
+            self.push_state();
+        }
     }
 
     fn dismiss_pending_credential(&mut self) {
@@ -1294,6 +1452,7 @@ impl App {
             "open_settings" => self.open_overlay(OverlayKind::Settings),
             "open_bookmarks" => self.open_overlay(OverlayKind::Bookmarks),
             "open_downloads" => self.open_overlay(OverlayKind::Downloads),
+            "open_credentials" => self.open_overlay(OverlayKind::Credentials),
             "toggle_bookmark" => self.toggle_bookmark(),
             "toggle_fullscreen" => self.toggle_fullscreen(),
             "stop" => self.stop_active(),
@@ -1375,8 +1534,12 @@ impl App {
                 self.save_settings(&message.value);
                 self.close_overlay();
             }
-            "settings_close" | "bookmarks_close" | "downloads_close" => self.close_overlay(),
+            "settings_close" | "bookmarks_close" | "downloads_close" | "credentials_close" => {
+                self.close_overlay()
+            }
             "downloads_open_folder" => self.open_downloads_folder(),
+            "credential_use" => self.use_saved_credential(&message.value),
+            "credential_remove" => self.remove_saved_credential(&message.value),
             "bookmark_open" => {
                 self.close_overlay();
                 if let Some(url) = resolve_input(&message.value, self.settings.search_engine) {

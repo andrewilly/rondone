@@ -120,6 +120,48 @@ impl Vault {
             .map(|entry| (entry.username.as_str(), entry.password.as_str()))
     }
 
+    /// All stored `(origin, username)` pairs, most recent first. Passwords are
+    /// never exposed here (the chrome and panels only ever see this list).
+    pub fn list(&self) -> Vec<(&str, &str)> {
+        self.entries
+            .iter()
+            .rev()
+            .map(|entry| (entry.origin.as_str(), entry.username.as_str()))
+            .collect()
+    }
+
+    /// Most recent credential for an exact `(origin, username)` pair.
+    pub fn lookup_user(&self, origin: &str, username: &str) -> Option<(&str, &str)> {
+        let origin = origin.trim();
+        let username = username.trim();
+        if !is_allowed_origin(origin) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.origin == origin && entry.username == username)
+            .map(|entry| (entry.username.as_str(), entry.password.as_str()))
+    }
+
+    /// Move an existing credential to the most recent position.
+    /// Returns `true` when the order actually changed.
+    pub fn touch(&mut self, origin: &str, username: &str) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.origin == origin && entry.username == username)
+        else {
+            return false;
+        };
+        if index == self.entries.len() - 1 {
+            return false;
+        }
+        let entry = self.entries.remove(index);
+        self.entries.push(entry);
+        true
+    }
+
     pub fn remove(&mut self, origin: &str, username: Option<&str>) -> bool {
         let origin = origin.trim();
         let before = self.entries.len();
@@ -399,6 +441,41 @@ mod tests {
         let opened = open(&sealed, &KEY).unwrap();
         assert_eq!(opened.len(), 1);
         assert_eq!(opened.lookup("https://ok.example"), Some(("ada", "pw")));
+    }
+
+    #[test]
+    fn list_and_lookup_user_support_multiple_accounts() {
+        let mut vault = Vault::default();
+        assert!(vault.add("https://example.com", "ada", "first"));
+        assert!(vault.add("https://example.com", "bob", "second"));
+        assert!(vault.add("https://other.example", "zoe", "third"));
+
+        assert_eq!(
+            vault.list(),
+            vec![
+                ("https://other.example", "zoe"),
+                ("https://example.com", "bob"),
+                ("https://example.com", "ada"),
+            ]
+        );
+        assert_eq!(vault.lookup("https://example.com"), Some(("bob", "second")));
+        assert_eq!(
+            vault.lookup_user("https://example.com", "ada"),
+            Some(("ada", "first"))
+        );
+        assert_eq!(vault.lookup_user("https://example.com", "carol"), None);
+        assert_eq!(vault.lookup_user("http://example.com", "ada"), None);
+    }
+
+    #[test]
+    fn touch_promotes_a_credential_to_most_recent() {
+        let mut vault = Vault::default();
+        vault.add("https://example.com", "ada", "first");
+        vault.add("https://example.com", "bob", "second");
+        assert!(!vault.touch("https://example.com", "bob"));
+        assert!(vault.touch("https://example.com", "ada"));
+        assert_eq!(vault.lookup("https://example.com"), Some(("ada", "first")));
+        assert!(!vault.touch("https://example.com", "nobody"));
     }
 
     #[test]

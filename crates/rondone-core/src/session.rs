@@ -14,6 +14,13 @@ pub const MIN_WINDOW_WIDTH: u32 = 320;
 pub const MIN_WINDOW_HEIGHT: u32 = 240;
 pub const MAX_WINDOW_SIDE: u32 = 10_000;
 
+/// Top-left corner of the window in physical screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
 /// Restorable window geometry, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowState {
@@ -21,6 +28,8 @@ pub struct WindowState {
     pub height: u32,
     #[serde(default)]
     pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<WindowPosition>,
 }
 
 impl WindowState {
@@ -30,6 +39,10 @@ impl WindowState {
             width: self.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIDE),
             height: self.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIDE),
             maximized: self.maximized,
+            position: self.position.map(|pos| WindowPosition {
+                x: pos.x.clamp(-100_000, 100_000),
+                y: pos.y.clamp(-100_000, 100_000),
+            }),
         }
     }
 }
@@ -164,10 +177,13 @@ mod tests {
             width: 1280,
             height: 720,
             maximized: true,
+            position: Some(WindowPosition { x: 40, y: 60 }),
         });
         session.save(&path).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"window\":{\"width\":1280,\"height\":720,\"maximized\":true}"));
+        assert!(raw.contains(
+            "\"window\":{\"width\":1280,\"height\":720,\"maximized\":true,\"position\":{\"x\":40,\"y\":60}}"
+        ));
         assert_eq!(Session::load(&path), session);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -190,6 +206,7 @@ mod tests {
                 width: MIN_WINDOW_WIDTH,
                 height: MAX_WINDOW_SIDE,
                 maximized: false,
+                position: None,
             })
         );
         let _ = fs::remove_file(&path);

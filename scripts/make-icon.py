@@ -124,7 +124,7 @@ def render(size):
     return bytes(out)
 
 
-def write_png(path, size, rgba):
+def png_bytes(size, rgba):
     def chunk(kind, payload):
         body = kind + payload
         return (
@@ -142,15 +142,41 @@ def write_png(path, size, rgba):
     png += chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
     png += chunk(b"IEND", b"")
+    return png
+
+
+def write_png(path, size, rgba):
     with open(path, "wb") as handle:
-        handle.write(png)
+        handle.write(png_bytes(size, rgba))
+
+
+def write_ico(path, sizes):
+    """ICO with PNG-compressed frames (supported since Windows Vista)."""
+    frames = [(size, png_bytes(size, render(size))) for size in sizes]
+    header = struct.pack("<HHH", 0, 1, len(frames))
+    offset = len(header) + 16 * len(frames)
+    directory = b""
+    data = b""
+    for size, png in frames:
+        dim = 0 if size >= 256 else size
+        directory += struct.pack(
+            "<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png), offset
+        )
+        data += png
+        offset += len(png)
+    with open(path, "wb") as handle:
+        handle.write(header + directory + data)
 
 
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ("rgba", "png"):
+    if len(sys.argv) != 4 or sys.argv[1] not in ("rgba", "png", "ico"):
         print(__doc__)
         return 2
-    kind, size, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    kind, arg, path = sys.argv[1], sys.argv[2], sys.argv[3]
+    if kind == "ico":
+        write_ico(path, [int(part) for part in arg.split(",")])
+        return 0
+    size = int(arg)
     rgba = render(size)
     if kind == "rgba":
         with open(path, "wb") as handle:

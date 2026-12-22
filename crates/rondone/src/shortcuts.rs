@@ -143,8 +143,11 @@ pub const CONTENT_INIT_JS: &str = r#"
 
   function requestCredential() {
     var origin = loginOrigin();
-    if (!origin || !findLoginForm()) return;
-    send('credentials_lookup', origin);
+    if (!origin) return;
+    var form = findLoginForm();
+    if (!form) return;
+    var username = form.username ? (form.username.value || '') : '';
+    send('credentials_lookup', JSON.stringify({ origin: origin, username: username }));
   }
 
   function scheduleLookup() {

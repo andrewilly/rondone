@@ -294,6 +294,9 @@
     <button class="icon" id="downloads" title="Downloads" aria-label="Downloads">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
     </button>
+    <button class="icon" id="credentials" title="Saved logins" aria-label="Saved logins">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.6 17.4a2 2 0 0 0-.6 1.4V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.2a2 2 0 0 0 1.4-.6l.8-.8a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r="1"/></svg>
+    </button>
     <button class="icon" id="settings" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4 6h10"/><path d="M18 6h2"/><circle cx="16" cy="6" r="2"/>
@@ -334,6 +337,7 @@
   var bookmark = document.getElementById('bookmark');
   var bookmarks = document.getElementById('bookmarks');
   var downloads = document.getElementById('downloads');
+  var credentials = document.getElementById('credentials');
   var settings = document.getElementById('settings');
   var form = document.getElementById('nav');
   var lock = document.getElementById('lock');
@@ -475,6 +479,7 @@
   credentialDismiss.addEventListener('click', function () { send({ action: 'credential_dismiss' }); });
   bookmarks.addEventListener('click', function () { send({ action: 'open_bookmarks' }); });
   downloads.addEventListener('click', function () { send({ action: 'open_downloads' }); });
+  credentials.addEventListener('click', function () { send({ action: 'open_credentials' }); });
   settings.addEventListener('click', function () { send({ action: 'open_settings' }); });
 
   window.addEventListener('keydown', function (event) {

@@ -8,7 +8,7 @@
 
 Rondone is a native desktop browser written in Rust. It renders pages with the
 web engine already shipped by the operating system — WebKit on macOS, WebView2
-on Windows, WebKitGTK on Linux — so the whole browser is a **~965 KB** binary
+on Windows, WebKitGTK on Linux — so the whole browser is a **~990 KB** binary
 with no bundled engine to download, patch or update.
 
 > Named after the *rondone* (the common swift), the fastest bird in level
@@ -18,7 +18,7 @@ with no bundled engine to download, patch or update.
 
 ## Why Rondone
 
-- **Tiny** — a single ~965 KB executable; the `.app` bundle is about 1.1 MB
+- **Tiny** — a single ~990 KB executable; the `.app` bundle is about 1.1 MB
   on Intel macOS. No Chromium, no Electron, no runtime to ship.
 - **Fast** — the engine is the OS web engine, already in memory on most
   machines; the browser adds a 72 px HTML chrome on top of it.
@@ -39,7 +39,8 @@ with no bundled engine to download, patch or update.
 | **Session** | Open tabs and window geometry (size, maximized) restored on the next launch; extra tabs load lazily on first activation |
 | **Bookmarks** | Star toggle in the toolbar (`Cmd/Ctrl+D`) and a bookmarks panel to open or remove entries |
 | **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with an "Open folder" action |
-| **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, saved credentials are filled into login forms automatically |
+| **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, forms are filled automatically (most recent account, or the account matching a typed username), and a saved-logins panel fills or removes entries |
+| **Desktop integration** | Window icon and geometry (size, position, maximized) restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns` |
 | **Panels** | Settings (search engine, home page) and bookmarks and downloads panels share one lazily-created overlay webview |
 | **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
 | **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
@@ -50,9 +51,9 @@ with no bundled engine to download, patch or update.
 
 | Metric | Value |
 |---|---|
-| Release binary, macOS x86_64 (LTO + strip) | 967 KB |
-| Intel-only `.app` bundle | 1.1 MB (zip: 562 KB) |
-| Universal `.app` bundle (x86_64 + arm64) | 2.0 MB (zip: 1.0 MB) |
+| Release binary, macOS x86_64 (LTO + strip) | 988 KB |
+| Intel-only `.app` bundle | 1.1 MB (zip: 566 KB) |
+| Universal `.app` bundle (x86_64 + arm64) | 2.1 MB (zip: 1.0 MB) |
 | Unit tests | 80 (56 core + 24 shell) |
 | Clean build from scratch (4 cores) | ~3 minutes |
 
@@ -141,7 +142,7 @@ All files live in one per-user directory:
 | `settings.json` | `home_url` and `search_engine` (edited from the settings panel) |
 | `history.json` | visited `http`/`https` pages, de-duplicated by URL, max 5 000 entries |
 | `bookmarks.json` | bookmarked pages, max 500 entries |
-| `session.json` | open tab URLs (max 16) and window geometry (size, maximized) |
+| `session.json` | open tab URLs (max 16) and window geometry (size, position, maximized) |
 | `vault.json` | credential vault sealed with AES-256-GCM (contains no plaintext) |
 | `vault.key` | 32-byte vault key, hex-encoded, mode 0600 (same directory) |
 
@@ -195,6 +196,9 @@ the parent console when launched from a terminal.
   never receives the password (the save prompt shows origin and username
   only); filled credentials are only sent back to the page that asked for its
   own origin; passwords are wiped from memory on drop (best effort).
+- **Saved-logins panel** — receives only origins and usernames, never
+  passwords; a fill request is resolved host-side and written straight into the
+  active page form.
 - **State files** — `settings.json`, `history.json`, `bookmarks.json`,
   `session.json` and `vault.json` are written through a temporary file plus
   rename, so a crash cannot leave a truncated file behind.
@@ -212,7 +216,7 @@ crates/
     settings.rs         settings.json
     history.rs          history.json
     bookmarks.rs        bookmarks.json
-    session.rs          session.json (tabs + window geometry)
+    session.rs          session.json (tabs + window geometry + position)
     vault.rs            credential vault: model, origin policy, AES-256-GCM seal/open
     downloads.rs        file-name sanitising, unique download paths
     paths.rs            per-OS config and downloads directories (no dirs crate)
@@ -224,10 +228,12 @@ crates/
     settings.html       settings panel
     bookmarks.html      bookmarks panel
     downloads.html      downloads panel
+    credentials.html    saved-logins panel
     shortcuts.rs        script injected into pages (token-authenticated),
                         login form detection, autofill and capture
     secrets.rs          vault.key creation (0600) and key loading
     icon.rs             window icon embedded as raw RGBA
+    build.rs            Windows resource embedding (icon.ico, version metadata)
     console.rs          Windows console attach for GUI-subsystem release builds
     cli.rs              argument parsing
 scripts/
@@ -287,12 +293,14 @@ on the Windows runner in CI.
 
 - One window per process; no tab reordering, dragging or tear-off
 - No extensions
-- Saved credentials: one entry is filled per origin (the most recent); there is
-  no panel yet to list or delete saved logins — delete `vault.json` and
-  `vault.key` to reset the vault
+- Saved credentials: autofill picks the most recent account for an origin, or
+  the saved account whose username is already typed in the form; the panel does
+  not add or edit credentials (saving happens from the toolbar prompt)
 - The vault key is a 0600 file in the config directory (no OS keychain
   integration), so anyone who can read your user profile can decrypt the vault
 - No master password and no credential sync
+- Windows binaries embed the `.exe` icon and version metadata in the CI build;
+  Linux executables have no icon metadata (desktop files are not shipped yet)
 - Bookmarks panel only opens/removes entries (no search, rename or folders)
 - Downloads panel has no progress indicator and covers the current session only
 - On Linux only X11/XWayland is supported (wry child webviews)
@@ -303,7 +311,7 @@ on the Windows runner in CI.
 
 - History panel with search
 - Download progress and persisted download list
-- Credentials panel (list and remove saved logins)
+- Master password or OS keychain for the vault key
 - Address bar suggestions from history and bookmarks
 - Tabs: session-wide closed-tab stack, middle-click close
 

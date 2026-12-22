@@ -14,6 +14,9 @@ path = "src/main.rs"
 gtk = "0.19"
 x11-dl = "2"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
   "Win32_Foundation",
