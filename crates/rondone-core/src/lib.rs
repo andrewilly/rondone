@@ -5,6 +5,7 @@
 //! and the browsing history. It is kept free of platform crates so it can be
 //! unit tested everywhere and reused by alternative engine backends.
 
+pub mod bookmarks;
 pub mod downloads;
 pub mod fsutil;
 pub mod history;
@@ -13,6 +14,7 @@ pub mod search;
 pub mod session;
 pub mod settings;
 
+pub use bookmarks::Bookmarks;
 pub use downloads::{file_name_from_url, sanitize_filename, unique_path};
 pub use history::{History, HistoryEntry};
 pub use paths::{config_dir, downloads_dir};

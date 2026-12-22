@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rondone_core::settings::DEFAULT_HOME;
 use rondone_core::{
-    display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, History,
-    SearchEngine, Session, Settings,
+    display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, Bookmarks,
+    History, SearchEngine, Session, Settings,
 };
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -20,8 +20,9 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{Rect, WebView, WebViewBuilder};
 
-use crate::chrome::{CHROME_HTML, SETTINGS_HTML};
+use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, SETTINGS_HTML};
 use crate::cli::Cli;
+use crate::icon;
 use crate::shortcuts::content_init_script;
 use crate::smoke::{self, Smoke};
 
@@ -82,7 +83,7 @@ impl SettingsPayload {
 
 /// Actions a web page is allowed to trigger (keyboard shortcuts and
 /// `target="_blank"`). Anything else is ignored.
-const CONTENT_ACTIONS: [&str; 7] = [
+const CONTENT_ACTIONS: [&str; 8] = [
     "focus_address",
     "reload",
     "back",
@@ -90,7 +91,15 @@ const CONTENT_ACTIONS: [&str; 7] = [
     "close_tab",
     "new_tab",
     "toggle_fullscreen",
+    "toggle_bookmark",
 ];
+
+/// Which panel the overlay webview is currently showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    Settings,
+    Bookmarks,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +121,7 @@ struct ChromeView {
     loading: bool,
     can_back: bool,
     can_forward: bool,
+    bookmarked: bool,
 }
 
 /// Events delivered to the winit event loop from webview callbacks.
@@ -178,6 +188,8 @@ pub struct App {
     session: Session,
     session_path: PathBuf,
     restore_session: bool,
+    bookmarks: Bookmarks,
+    bookmarks_path: PathBuf,
     persist: bool,
     initial_url: String,
     downloads_dir: PathBuf,
@@ -188,6 +200,7 @@ pub struct App {
     window: Option<Arc<Window>>,
     chrome: Option<WebView>,
     overlay: Option<WebView>,
+    overlay_kind: Option<OverlayKind>,
     overlay_open: bool,
     tabs: Vec<Tab>,
     active: Option<TabId>,
@@ -211,6 +224,12 @@ pub fn run(cli: &Cli) -> u8 {
         History::load(&history_path, rondone_core::history::DEFAULT_LIMIT)
     };
 
+    let bookmarks_path = config_dir.join("bookmarks.json");
+    let bookmarks = if smoke {
+        Bookmarks::default()
+    } else {
+        Bookmarks::load(&bookmarks_path)
+    };
     let session_path = config_dir.join("session.json");
     let restore_session = cli.url.is_none() && !smoke;
     let session = if restore_session {
@@ -264,6 +283,8 @@ pub fn run(cli: &Cli) -> u8 {
         session,
         session_path,
         restore_session,
+        bookmarks,
+        bookmarks_path,
         persist: !smoke,
         initial_url,
         downloads_dir,
@@ -274,6 +295,7 @@ pub fn run(cli: &Cli) -> u8 {
         window: None,
         chrome: None,
         overlay: None,
+        overlay_kind: None,
         overlay_open: false,
         tabs: Vec::new(),
         active: None,
@@ -402,6 +424,7 @@ impl App {
             .with_inner_size(winit::dpi::LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT))
             .with_min_inner_size(winit::dpi::LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let window = Arc::new(event_loop.create_window(attributes)?);
+        window.set_window_icon(icon::window_icon());
 
         let (chrome_bounds, _) = layout_bounds(window.inner_size(), window.scale_factor());
 
@@ -675,6 +698,9 @@ impl App {
             loading: active.map(|tab| tab.loading).unwrap_or(false),
             can_back: active.map(|tab| tab.can_back).unwrap_or(false),
             can_forward: active.map(|tab| tab.can_forward).unwrap_or(false),
+            bookmarked: active
+                .map(|tab| self.bookmarks.contains(&tab.url))
+                .unwrap_or(false),
         }
     }
 
@@ -708,18 +734,26 @@ impl App {
         }
     }
 
-    fn ensure_overlay(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.overlay.is_some() {
+    fn ensure_overlay(&mut self, kind: OverlayKind) -> Result<(), Box<dyn std::error::Error>> {
+        if self.overlay.is_some() && self.overlay_kind == Some(kind) {
             return Ok(());
         }
+        // Switching panel type: drop the old view (and its web process) first.
+        self.overlay = None;
+        self.overlay_kind = Some(kind);
+
         let window = self
             .window
             .clone()
-            .ok_or("cannot open settings before the window")?;
+            .ok_or("cannot open a panel before the window")?;
         let (_, content_bounds) = layout_bounds(window.inner_size(), window.scale_factor());
+        let html = match kind {
+            OverlayKind::Settings => SETTINGS_HTML,
+            OverlayKind::Bookmarks => BOOKMARKS_HTML,
+        };
         let proxy = self.proxy.clone();
         let overlay = WebViewBuilder::new()
-            .with_html(SETTINGS_HTML)
+            .with_html(html)
             .with_bounds(content_bounds)
             .with_visible(false)
             .with_ipc_handler(move |request| {
@@ -730,9 +764,9 @@ impl App {
         Ok(())
     }
 
-    fn open_settings(&mut self) {
-        if let Err(err) = self.ensure_overlay() {
-            eprintln!("rondone: cannot open settings: {err}");
+    fn open_overlay(&mut self, kind: OverlayKind) {
+        if let Err(err) = self.ensure_overlay(kind) {
+            eprintln!("rondone: cannot open panel: {err}");
             return;
         }
         self.overlay_open = true;
@@ -743,8 +777,8 @@ impl App {
             let _ = overlay.set_visible(true);
             let _ = overlay.focus();
         }
-        self.push_settings_to_overlay();
-        self.log(format_args!("settings opened"));
+        self.push_overlay_data();
+        self.log(format_args!("panel opened: {kind:?}"));
     }
 
     /// Drop the overlay webview entirely when it is no longer needed: keeping
@@ -752,6 +786,7 @@ impl App {
     /// rarely open.
     fn discard_overlay(&mut self) {
         self.overlay = None;
+        self.overlay_kind = None;
         self.overlay_open = false;
     }
 
@@ -759,16 +794,60 @@ impl App {
         if self.overlay_open {
             self.discard_overlay();
             self.focus_content();
-            self.log(format_args!("settings closed"));
+            self.log(format_args!("panel closed"));
         }
     }
 
-    fn push_settings_to_overlay(&self) {
+    fn push_overlay_data(&self) {
         let Some(overlay) = &self.overlay else { return };
-        if let Ok(json) = serde_json::to_string(&self.settings) {
-            let script =
-                format!("window.__rondoneSettings && window.__rondoneSettings.load({json})");
-            let _ = overlay.evaluate_script(&script);
+        match self.overlay_kind {
+            Some(OverlayKind::Settings) => {
+                if let Ok(json) = serde_json::to_string(&self.settings) {
+                    let script = format!(
+                        "window.__rondoneSettings && window.__rondoneSettings.load({json})"
+                    );
+                    let _ = overlay.evaluate_script(&script);
+                }
+            }
+            Some(OverlayKind::Bookmarks) => {
+                if let Ok(json) = serde_json::to_string(self.bookmarks.entries()) {
+                    let script = format!(
+                        "window.__rondoneBookmarks && window.__rondoneBookmarks.load({json})"
+                    );
+                    let _ = overlay.evaluate_script(&script);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let url = tab.url.clone();
+        let title = tab.label();
+        if !rondone_core::bookmarks::is_bookmarkable(&url) {
+            return;
+        }
+        let added = self.bookmarks.toggle(&url, &title);
+        if let Err(err) = self.bookmarks.save(&self.bookmarks_path) {
+            eprintln!("rondone: cannot save bookmarks: {err}");
+        }
+        self.log(format_args!(
+            "bookmark {} url={url}",
+            if added { "added" } else { "removed" }
+        ));
+        self.push_state();
+    }
+
+    fn remove_bookmark(&mut self, url: &str) {
+        let url = url.trim();
+        if self.bookmarks.remove(url) {
+            if let Err(err) = self.bookmarks.save(&self.bookmarks_path) {
+                eprintln!("rondone: cannot save bookmarks: {err}");
+            }
+            self.log(format_args!("bookmark removed url={url}"));
+            self.push_state();
+            self.push_overlay_data();
         }
     }
 
@@ -876,7 +955,9 @@ impl App {
                 }
             }
             "focus_address" => self.focus_address(),
-            "open_settings" => self.open_settings(),
+            "open_settings" => self.open_overlay(OverlayKind::Settings),
+            "open_bookmarks" => self.open_overlay(OverlayKind::Bookmarks),
+            "toggle_bookmark" => self.toggle_bookmark(),
             "toggle_fullscreen" => self.toggle_fullscreen(),
             _ => {}
         }
@@ -932,6 +1013,7 @@ impl App {
                 self.new_tab(url);
             }
             "toggle_fullscreen" => self.toggle_fullscreen(),
+            "toggle_bookmark" => self.toggle_bookmark(),
             _ => {}
         }
     }
@@ -943,12 +1025,19 @@ impl App {
         self.log(format_args!("ipc from=overlay action={}", message.action));
 
         match message.action.as_str() {
-            "ready" if self.overlay_open => self.push_settings_to_overlay(),
+            "ready" if self.overlay_open => self.push_overlay_data(),
             "settings_save" => {
                 self.save_settings(&message.value);
                 self.close_overlay();
             }
-            "settings_close" => self.close_overlay(),
+            "settings_close" | "bookmarks_close" => self.close_overlay(),
+            "bookmark_open" => {
+                self.close_overlay();
+                if let Some(url) = resolve_input(&message.value, self.settings.search_engine) {
+                    self.load_in_active(&url);
+                }
+            }
+            "bookmark_remove" => self.remove_bookmark(&message.value),
             _ => {}
         }
     }

@@ -3,6 +3,7 @@
 mod app;
 mod chrome;
 mod cli;
+mod icon;
 mod shortcuts;
 mod smoke;
 

@@ -118,6 +118,7 @@
     stroke-linecap: round;
   }
   #new-tab { margin-left: 2px; }
+  #bookmark.on svg { fill: currentColor; }
   #toolbar {
     position: relative;
     display: flex;
@@ -246,6 +247,12 @@
       <input id="address" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
              placeholder="Search or enter address" aria-label="Address">
     </form>
+    <button class="icon" id="bookmark" title="Bookmark this page" aria-label="Bookmark this page">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14 2 9.27l6.91-1.01z"/></svg>
+    </button>
+    <button class="icon" id="bookmarks" title="Bookmarks" aria-label="Bookmarks">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+    </button>
     <button class="icon" id="settings" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4 6h10"/><path d="M18 6h2"/><circle cx="16" cy="6" r="2"/>
@@ -267,7 +274,8 @@
     title: '',
     loading: false,
     canBack: false,
-    canForward: false
+    canForward: false,
+    bookmarked: false
   };
   var tabsEl = document.getElementById('tabs');
   var address = document.getElementById('address');
@@ -276,6 +284,8 @@
   var reload = document.getElementById('reload');
   var home = document.getElementById('home');
   var newTab = document.getElementById('new-tab');
+  var bookmark = document.getElementById('bookmark');
+  var bookmarks = document.getElementById('bookmarks');
   var settings = document.getElementById('settings');
   var form = document.getElementById('nav');
   var lock = document.getElementById('lock');
@@ -350,6 +360,8 @@
     back.disabled = !state.canBack;
     forward.disabled = !state.canForward;
     lock.classList.toggle('visible', state.url.indexOf('https://') === 0);
+    bookmark.classList.toggle('on', !!state.bookmarked);
+    bookmark.title = state.bookmarked ? 'Remove bookmark' : 'Bookmark this page';
     document.body.classList.toggle('loading', !!state.loading);
   }
 
@@ -398,6 +410,8 @@
   reload.addEventListener('click', function () { send({ action: 'reload' }); });
   home.addEventListener('click', function () { send({ action: 'home' }); });
   newTab.addEventListener('click', function () { send({ action: 'new_tab' }); });
+  bookmark.addEventListener('click', function () { send({ action: 'toggle_bookmark' }); });
+  bookmarks.addEventListener('click', function () { send({ action: 'open_bookmarks' }); });
   settings.addEventListener('click', function () { send({ action: 'open_settings' }); });
 
   window.addEventListener('keydown', function (event) {
@@ -411,6 +425,7 @@
     if (mod && !event.altKey) {
       if (key === 'l') { event.preventDefault(); window.__rondone.focusAddress(); return; }
       if (key === 'r') { event.preventDefault(); send({ action: 'reload' }); return; }
+      if (key === 'd') { event.preventDefault(); send({ action: 'toggle_bookmark' }); return; }
       if (key === 't') { event.preventDefault(); send({ action: 'new_tab' }); return; }
       if (key === 'w') { event.preventDefault(); send({ action: 'close_tab' }); return; }
       if (key === '[') { event.preventDefault(); send({ action: 'back' }); return; }

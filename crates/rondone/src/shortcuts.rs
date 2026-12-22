@@ -46,6 +46,7 @@ pub const CONTENT_INIT_JS: &str = r#"
     } else if (mod && !e.altKey) {
       if (key === 'l') { action = 'focus_address'; }
       else if (key === 'r') { action = 'reload'; }
+      else if (key === 'd') { action = 'toggle_bookmark'; }
       else if (key === 't') { action = 'new_tab'; }
       else if (key === 'w') { action = 'close_tab'; }
       else if (key === '[') { action = 'back'; }
