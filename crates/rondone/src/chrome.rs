@@ -1,5 +1,6 @@
-//! Embedded HTML for the browser chrome and the settings overlay.
+//! Embedded HTML for the browser chrome and the panel overlays.
 
 pub const CHROME_HTML: &str = include_str!("chrome.html");
 pub const SETTINGS_HTML: &str = include_str!("settings.html");
 pub const BOOKMARKS_HTML: &str = include_str!("bookmarks.html");
+pub const DOWNLOADS_HTML: &str = include_str!("downloads.html");

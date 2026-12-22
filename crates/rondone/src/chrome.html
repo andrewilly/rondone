@@ -209,7 +209,9 @@
     transform: scaleX(0);
   }
   body.loading #progress { opacity: 1; animation: progress 1.1s ease-in-out infinite; }
-  body.loading #reload svg { animation: spin .9s linear infinite; }
+  #reload .stop-icon { display: none; }
+  body.loading #reload .reload-icon { display: none; }
+  body.loading #reload .stop-icon { display: block; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes progress {
     0% { transform: translateX(-100%) scaleX(.35); }
@@ -234,7 +236,8 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
     </button>
     <button class="icon" id="reload" title="Reload" aria-label="Reload">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+      <svg class="reload-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+      <svg class="stop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg>
     </button>
     <button class="icon" id="home" title="Home" aria-label="Home">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V21h13V9.5"/></svg>
@@ -252,6 +255,9 @@
     </button>
     <button class="icon" id="bookmarks" title="Bookmarks" aria-label="Bookmarks">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+    </button>
+    <button class="icon" id="downloads" title="Downloads" aria-label="Downloads">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
     </button>
     <button class="icon" id="settings" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -286,6 +292,7 @@
   var newTab = document.getElementById('new-tab');
   var bookmark = document.getElementById('bookmark');
   var bookmarks = document.getElementById('bookmarks');
+  var downloads = document.getElementById('downloads');
   var settings = document.getElementById('settings');
   var form = document.getElementById('nav');
   var lock = document.getElementById('lock');
@@ -362,6 +369,8 @@
     lock.classList.toggle('visible', state.url.indexOf('https://') === 0);
     bookmark.classList.toggle('on', !!state.bookmarked);
     bookmark.title = state.bookmarked ? 'Remove bookmark' : 'Bookmark this page';
+    reload.title = state.loading ? 'Stop' : 'Reload';
+    reload.setAttribute('aria-label', reload.title);
     document.body.classList.toggle('loading', !!state.loading);
   }
 
@@ -407,11 +416,12 @@
 
   back.addEventListener('click', function () { send({ action: 'back' }); });
   forward.addEventListener('click', function () { send({ action: 'forward' }); });
-  reload.addEventListener('click', function () { send({ action: 'reload' }); });
+  reload.addEventListener('click', function () { send({ action: state.loading ? 'stop' : 'reload' }); });
   home.addEventListener('click', function () { send({ action: 'home' }); });
   newTab.addEventListener('click', function () { send({ action: 'new_tab' }); });
   bookmark.addEventListener('click', function () { send({ action: 'toggle_bookmark' }); });
   bookmarks.addEventListener('click', function () { send({ action: 'open_bookmarks' }); });
+  downloads.addEventListener('click', function () { send({ action: 'open_downloads' }); });
   settings.addEventListener('click', function () { send({ action: 'open_settings' }); });
 
   window.addEventListener('keydown', function (event) {
@@ -426,7 +436,7 @@
       if (key === 'l') { event.preventDefault(); window.__rondone.focusAddress(); return; }
       if (key === 'r') { event.preventDefault(); send({ action: 'reload' }); return; }
       if (key === 'd') { event.preventDefault(); send({ action: 'toggle_bookmark' }); return; }
-      if (key === 't') { event.preventDefault(); send({ action: 'new_tab' }); return; }
+      if (key === 't') { event.preventDefault(); send({ action: event.shiftKey ? 'reopen_tab' : 'new_tab' }); return; }
       if (key === 'w') { event.preventDefault(); send({ action: 'close_tab' }); return; }
       if (key === '[') { event.preventDefault(); send({ action: 'back' }); return; }
       if (key === ']') { event.preventDefault(); send({ action: 'forward' }); return; }

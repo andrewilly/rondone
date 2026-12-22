@@ -47,13 +47,16 @@ pub const CONTENT_INIT_JS: &str = r#"
       if (key === 'l') { action = 'focus_address'; }
       else if (key === 'r') { action = 'reload'; }
       else if (key === 'd') { action = 'toggle_bookmark'; }
-      else if (key === 't') { action = 'new_tab'; }
+      else if (key === 't') { action = e.shiftKey ? 'reopen_tab' : 'new_tab'; }
       else if (key === 'w') { action = 'close_tab'; }
       else if (key === '[') { action = 'back'; }
       else if (key === ']') { action = 'forward'; }
     } else if (e.altKey && !mod) {
       if (key === 'arrowleft') { action = 'back'; }
       else if (key === 'arrowright') { action = 'forward'; }
+    }
+    if (!action && key === 'escape' && document.readyState !== 'complete') {
+      action = 'stop';
     }
     if (!action) return;
     e.preventDefault();

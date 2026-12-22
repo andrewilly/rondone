@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Rondone downloads</title>
+<style>
+  :root {
+    --bg: #f6f6f7;
+    --card: #ffffff;
+    --fg: #1b1d21;
+    --muted: #6b7280;
+    --border: #d5d8de;
+    --ok: #15803d;
+    --bad: #b91c1c;
+    --accent: #2f6fed;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181b;
+      --card: #22242a;
+      --fg: #e9ebef;
+      --muted: #9aa1ab;
+      --border: #3a3e45;
+      --ok: #4ade80;
+      --bad: #f87171;
+      --accent: #6b9bff;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { display: flex; justify-content: center; padding: 40px 24px; }
+  .card {
+    width: 100%;
+    max-width: 640px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 20px 16px;
+  }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  .actions { display: flex; gap: 8px; }
+  button {
+    height: 30px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    cursor: default;
+  }
+  button.primary { border-color: var(--accent); color: var(--accent); }
+  .list { display: flex; flex-direction: column; }
+  .item {
+    padding: 8px 8px;
+    border-radius: 8px;
+    min-width: 0;
+  }
+  .item + .item { border-top: 1px solid var(--border); border-radius: 0; }
+  .name { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--muted); min-width: 0; }
+  .url { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1 1 auto; }
+  .status { flex: 0 0 auto; }
+  .status.done { color: var(--ok); }
+  .status.failed { color: var(--bad); }
+  .empty { padding: 24px 8px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <section class="card" aria-label="Downloads">
+    <header>
+      <h1>Downloads</h1>
+      <div class="actions">
+        <button id="open-folder" class="primary">Open folder</button>
+        <button id="close">Close</button>
+      </div>
+    </header>
+    <div class="list" id="list"></div>
+    <p class="empty" id="empty" hidden>No downloads in this session yet.</p>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  var list = document.getElementById('list');
+  var empty = document.getElementById('empty');
+  var openFolder = document.getElementById('open-folder');
+  var close = document.getElementById('close');
+
+  var LABELS = { pending: 'Downloading\u2026', done: 'Done', failed: 'Failed' };
+
+  function send(message) {
+    try { window.ipc.postMessage(JSON.stringify(message)); } catch (_) {}
+  }
+
+  function render(items) {
+    list.textContent = '';
+    items = items || [];
+    empty.hidden = items.length > 0;
+    items.forEach(function (item) {
+      var row = document.createElement('div');
+      row.className = 'item';
+
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = item.name || 'download';
+      row.appendChild(name);
+
+      var meta = document.createElement('span');
+      meta.className = 'meta';
+
+      var url = document.createElement('span');
+      url.className = 'url';
+      url.textContent = item.url || '';
+      meta.appendChild(url);
+
+      var status = document.createElement('span');
+      status.className = 'status ' + item.status;
+      status.textContent = LABELS[item.status] || item.status;
+      meta.appendChild(status);
+
+      row.appendChild(meta);
+      list.appendChild(row);
+    });
+  }
+
+  window.__rondoneDownloads = { load: render };
+
+  openFolder.addEventListener('click', function () { send({ action: 'downloads_open_folder' }); });
+  close.addEventListener('click', function () { send({ action: 'downloads_close' }); });
+  window.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') { send({ action: 'downloads_close' }); }
+  });
+
+  send({ action: 'ready' });
+})();
+</script>
+</body>
+</html>

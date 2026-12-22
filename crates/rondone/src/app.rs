@@ -2,10 +2,11 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rondone_core::session::is_restorable;
 use rondone_core::settings::DEFAULT_HOME;
 use rondone_core::{
     display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, Bookmarks,
@@ -20,7 +21,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{Rect, WebView, WebViewBuilder};
 
-use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, SETTINGS_HTML};
+use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, DOWNLOADS_HTML, SETTINGS_HTML};
 use crate::cli::Cli;
 use crate::icon;
 use crate::shortcuts::content_init_script;
@@ -42,6 +43,11 @@ const MIN_HEIGHT: f64 = 320.0;
 /// loading indicator is cleared (covers DNS/TLS failures, for which WebKit
 /// never reports a commit).
 const LOAD_COMMIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How many closed tabs can be reopened with the reopen-tab shortcut.
+const MAX_CLOSED_TABS: usize = 10;
+/// How many download entries the in-memory list keeps.
+const MAX_DOWNLOAD_RECORDS: usize = 50;
 
 pub type TabId = u64;
 
@@ -83,13 +89,15 @@ impl SettingsPayload {
 
 /// Actions a web page is allowed to trigger (keyboard shortcuts and
 /// `target="_blank"`). Anything else is ignored.
-const CONTENT_ACTIONS: [&str; 8] = [
+const CONTENT_ACTIONS: [&str; 10] = [
     "focus_address",
     "reload",
+    "stop",
     "back",
     "forward",
     "close_tab",
     "new_tab",
+    "reopen_tab",
     "toggle_fullscreen",
     "toggle_bookmark",
 ];
@@ -99,6 +107,22 @@ const CONTENT_ACTIONS: [&str; 8] = [
 enum OverlayKind {
     Settings,
     Bookmarks,
+    Downloads,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DownloadStatus {
+    Pending,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DownloadRecord {
+    name: String,
+    url: String,
+    status: DownloadStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,31 +153,16 @@ struct ChromeView {
 pub enum UserEvent {
     ChromeIpc(String),
     OverlayIpc(String),
-    ContentIpc {
-        tab: TabId,
-        raw: String,
-    },
-    TitleChanged {
-        tab: TabId,
-        title: String,
-    },
-    LoadStarted {
-        tab: TabId,
-        url: String,
-    },
-    LoadFinished {
-        tab: TabId,
-        url: String,
-    },
+    ContentIpc { tab: TabId, raw: String },
+    TitleChanged { tab: TabId, title: String },
+    LoadStarted { tab: TabId, url: String },
+    LoadFinished { tab: TabId, url: String },
     SmokeTick,
     SmokeChromeProbe(String),
     SmokeContentProbe(String),
     SmokeTimeout,
-    DownloadFinished {
-        url: String,
-        path: Option<PathBuf>,
-        ok: bool,
-    },
+    DownloadStarted { url: String, path: PathBuf },
+    DownloadFinished { url: String, ok: bool },
 }
 
 struct Tab {
@@ -190,6 +199,8 @@ pub struct App {
     restore_session: bool,
     bookmarks: Bookmarks,
     bookmarks_path: PathBuf,
+    closed_tabs: Vec<String>,
+    downloads: Vec<DownloadRecord>,
     persist: bool,
     initial_url: String,
     downloads_dir: PathBuf,
@@ -205,6 +216,8 @@ pub struct App {
     tabs: Vec<Tab>,
     active: Option<TabId>,
     next_tab_id: TabId,
+    chrome_ready: bool,
+    last_state_json: String,
     /// Wall-clock instant after which a navigation that never committed is
     /// considered failed. Only armed for navigations requested by the shell.
     loading_deadline: Option<Instant>,
@@ -297,6 +310,10 @@ pub fn run(cli: &Cli) -> u8 {
         tabs: Vec::new(),
         active: None,
         next_tab_id: 1,
+        closed_tabs: Vec::new(),
+        downloads: Vec::new(),
+        chrome_ready: false,
+        last_state_json: String::new(),
         loading_deadline: None,
     };
 
@@ -361,6 +378,20 @@ pub fn layout_bounds(size: PhysicalSize<u32>, scale_factor: f64) -> (Rect, Rect)
         size: LogicalSize::new(width, (height - chrome_height).max(1.0)).into(),
     };
     (chrome, content)
+}
+
+/// Push a closed tab URL on the reopen stack (bounded, consecutive duplicates ignored).
+fn remember_closed_tab(closed: &mut Vec<String>, url: &str) {
+    if !is_restorable(url) {
+        return;
+    }
+    if closed.last().map(|last| last == url).unwrap_or(false) {
+        return;
+    }
+    closed.push(url.to_string());
+    if closed.len() > MAX_CLOSED_TABS {
+        closed.remove(0);
+    }
 }
 
 fn unix_now() -> u64 {
@@ -490,6 +521,7 @@ impl App {
         let title_proxy = self.proxy.clone();
         let load_proxy = self.proxy.clone();
         let downloads_proxy = self.proxy.clone();
+        let downloads_started_proxy = self.proxy.clone();
         let downloads_dir = self.downloads_dir.clone();
 
         let mut builder = WebViewBuilder::new()
@@ -523,11 +555,15 @@ impl App {
                     .unwrap_or_else(|| file_name_from_url(&url));
                 let name = sanitize_filename(&suggested);
                 let target = unique_path(&downloads_dir, &name, |path| path.exists());
+                let _ = downloads_started_proxy.send_event(UserEvent::DownloadStarted {
+                    url,
+                    path: target.clone(),
+                });
                 *destination = target;
                 true
             })
-            .with_download_completed_handler(move |url, path, ok| {
-                let _ = downloads_proxy.send_event(UserEvent::DownloadFinished { url, path, ok });
+            .with_download_completed_handler(move |url, _path, ok| {
+                let _ = downloads_proxy.send_event(UserEvent::DownloadFinished { url, ok });
             });
 
         if let Some(url) = start_url {
@@ -612,8 +648,13 @@ impl App {
             return;
         };
         let was_active = self.active == Some(id);
+        let url = self.tabs[index]
+            .pending_url
+            .clone()
+            .unwrap_or_else(|| self.tabs[index].url.clone());
         // Dropping the webview removes it from the window.
         self.tabs.remove(index);
+        remember_closed_tab(&mut self.closed_tabs, &url);
         self.log(format_args!("tab {id} closed"));
         self.save_session();
         if self.tabs.is_empty() {
@@ -714,11 +755,20 @@ impl App {
         }
     }
 
-    fn push_state(&self) {
+    fn push_state(&mut self) {
         let Some(chrome) = &self.chrome else { return };
-        if let Ok(json) = serde_json::to_string(&self.chrome_view()) {
-            let script = format!("window.__rondone && window.__rondone.update({json})");
-            let _ = chrome.evaluate_script(&script);
+        let Ok(json) = serde_json::to_string(&self.chrome_view()) else {
+            return;
+        };
+        // Skip redundant updates (title/load events often repeat the same state).
+        // Before the chrome page reports "ready" nothing is cached: the first
+        // evaluation may be queued instead of executed.
+        if self.chrome_ready && json == self.last_state_json {
+            return;
+        }
+        let script = format!("window.__rondone && window.__rondone.update({json})");
+        if chrome.evaluate_script(&script).is_ok() && self.chrome_ready {
+            self.last_state_json = json;
         }
     }
 
@@ -760,6 +810,7 @@ impl App {
         let html = match kind {
             OverlayKind::Settings => SETTINGS_HTML,
             OverlayKind::Bookmarks => BOOKMARKS_HTML,
+            OverlayKind::Downloads => DOWNLOADS_HTML,
         };
         let proxy = self.proxy.clone();
         let overlay = WebViewBuilder::new()
@@ -827,6 +878,14 @@ impl App {
                     let _ = overlay.evaluate_script(&script);
                 }
             }
+            Some(OverlayKind::Downloads) => {
+                if let Ok(json) = serde_json::to_string(&self.downloads) {
+                    let script = format!(
+                        "window.__rondoneDownloads && window.__rondoneDownloads.load({json})"
+                    );
+                    let _ = overlay.evaluate_script(&script);
+                }
+            }
             None => {}
         }
     }
@@ -847,6 +906,93 @@ impl App {
             if added { "added" } else { "removed" }
         ));
         self.push_state();
+    }
+
+    /// Ask the active page to stop loading and clear the loading state.
+    fn stop_active(&mut self) {
+        if let Some(index) = self.active_index() {
+            let _ = self.tabs[index].webview.evaluate_script("window.stop()");
+            self.tabs[index].loading = false;
+        }
+        self.loading_deadline = None;
+        self.push_state();
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        let Some(url) = self.closed_tabs.pop() else {
+            return;
+        };
+        self.log(format_args!("reopen closed tab url={url}"));
+        self.new_tab(Some(url));
+    }
+
+    fn open_downloads_folder(&self) {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        if let Err(err) = std::process::Command::new(program)
+            .arg(&self.downloads_dir)
+            .spawn()
+        {
+            eprintln!("rondone: cannot open the downloads folder: {err}");
+        }
+    }
+
+    fn record_download_started(&mut self, url: String, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_name_from_url(&url));
+        self.log(format_args!("download started: {name} <- {url}"));
+        self.downloads.push(DownloadRecord {
+            name,
+            url,
+            status: DownloadStatus::Pending,
+        });
+        if self.downloads.len() > MAX_DOWNLOAD_RECORDS {
+            let excess = self.downloads.len() - MAX_DOWNLOAD_RECORDS;
+            self.downloads.drain(0..excess);
+        }
+        self.push_downloads_if_open();
+    }
+
+    fn record_download_finished(&mut self, url: &str, ok: bool) {
+        let status = if ok {
+            DownloadStatus::Done
+        } else {
+            DownloadStatus::Failed
+        };
+        let existing = self
+            .downloads
+            .iter_mut()
+            .rev()
+            .find(|record| record.url == url && record.status == DownloadStatus::Pending);
+        match existing {
+            Some(record) => record.status = status,
+            None => {
+                self.downloads.push(DownloadRecord {
+                    name: file_name_from_url(url),
+                    url: url.to_string(),
+                    status,
+                });
+            }
+        }
+        if ok {
+            self.log(format_args!("download finished: {url}"));
+        } else {
+            eprintln!("rondone: download failed: {url}");
+        }
+        self.push_downloads_if_open();
+    }
+
+    fn push_downloads_if_open(&self) {
+        if self.overlay_open && self.overlay_kind == Some(OverlayKind::Downloads) {
+            self.push_overlay_data();
+        }
     }
 
     fn remove_bookmark(&mut self, url: &str) {
@@ -932,6 +1078,8 @@ impl App {
 
         match message.action.as_str() {
             "ready" => {
+                self.chrome_ready = true;
+                self.last_state_json.clear();
                 self.push_state();
                 let blank = self
                     .active_tab()
@@ -985,8 +1133,11 @@ impl App {
             "focus_address" => self.focus_address(),
             "open_settings" => self.open_overlay(OverlayKind::Settings),
             "open_bookmarks" => self.open_overlay(OverlayKind::Bookmarks),
+            "open_downloads" => self.open_overlay(OverlayKind::Downloads),
             "toggle_bookmark" => self.toggle_bookmark(),
             "toggle_fullscreen" => self.toggle_fullscreen(),
+            "stop" => self.stop_active(),
+            "reopen_tab" => self.reopen_closed_tab(),
             _ => {}
         }
     }
@@ -1042,6 +1193,8 @@ impl App {
             }
             "toggle_fullscreen" => self.toggle_fullscreen(),
             "toggle_bookmark" => self.toggle_bookmark(),
+            "stop" => self.stop_active(),
+            "reopen_tab" => self.reopen_closed_tab(),
             _ => {}
         }
     }
@@ -1058,7 +1211,8 @@ impl App {
                 self.save_settings(&message.value);
                 self.close_overlay();
             }
-            "settings_close" | "bookmarks_close" => self.close_overlay(),
+            "settings_close" | "bookmarks_close" | "downloads_close" => self.close_overlay(),
+            "downloads_open_folder" => self.open_downloads_folder(),
             "bookmark_open" => {
                 self.close_overlay();
                 if let Some(url) = resolve_input(&message.value, self.settings.search_engine) {
@@ -1328,18 +1482,11 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 self.dispatch_smoke(event_loop, action);
             }
-            UserEvent::DownloadFinished { url, path, ok } => {
-                if ok {
-                    match &path {
-                        Some(path) => self.log(format_args!(
-                            "download finished: {url} -> {}",
-                            path.display()
-                        )),
-                        None => self.log(format_args!("download finished: {url}")),
-                    }
-                } else {
-                    eprintln!("rondone: download failed: {url}");
-                }
+            UserEvent::DownloadStarted { url, path } => {
+                self.record_download_started(url, &path);
+            }
+            UserEvent::DownloadFinished { url, ok, .. } => {
+                self.record_download_finished(&url, ok);
             }
             UserEvent::SmokeTimeout => {
                 let outcome = self.smoke.as_mut().and_then(|smoke| smoke.on_timeout());
@@ -1422,6 +1569,21 @@ mod tests {
         let next = payload.apply(&current);
         assert_eq!(next.home_url, DEFAULT_HOME);
         assert_eq!(next.search_engine, SearchEngine::Bing);
+    }
+
+    #[test]
+    fn closed_tab_stack_is_bounded_and_filtered() {
+        let mut closed = Vec::new();
+        remember_closed_tab(&mut closed, "about:blank");
+        remember_closed_tab(&mut closed, "https://a.example");
+        remember_closed_tab(&mut closed, "https://a.example");
+        assert_eq!(closed, vec!["https://a.example"]);
+        for i in 0..20 {
+            remember_closed_tab(&mut closed, &format!("https://e{i}.example"));
+        }
+        assert_eq!(closed.len(), MAX_CLOSED_TABS);
+        assert_eq!(closed.last().unwrap(), "https://e19.example");
+        assert!(!closed.contains(&"https://a.example".to_string()));
     }
 
     #[test]
