@@ -45,6 +45,7 @@
   h1 { margin: 0 0 18px; font-size: 18px; font-weight: 600; }
   .field { margin-bottom: 16px; }
   label { display: block; margin-bottom: 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  label.check { display: flex; margin-bottom: 0; }
   input, select {
     width: 100%;
     height: 34px;
@@ -58,6 +59,19 @@
   }
   input:focus, select:focus { border-color: var(--accent); }
   .hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--fg);
+    text-transform: none;
+    letter-spacing: 0;
+    margin: 0;
+  }
+  .check input { width: 16px; height: 16px; margin: 0; padding: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .status { margin-top: 6px; font-size: 12px; color: var(--muted); min-height: 16px; }
   footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
   button {
     height: 32px;
@@ -98,6 +112,21 @@
       <input id="home" type="text" spellcheck="false" placeholder="about:blank">
       <div class="hint">URL or search query opened by the Home button, e.g. <code>example.com</code></div>
     </div>
+    <div class="field">
+      <label class="check" for="memory-saver">
+        <input id="memory-saver" type="checkbox">
+        <span>Memory Saver: discard idle background tabs</span>
+      </label>
+      <div class="hint">Background tabs inactive for 10 minutes release their memory and reload when selected again.</div>
+    </div>
+    <div class="field">
+      <label>Privacy</label>
+      <div class="row">
+        <button type="button" id="clear-history">Clear history</button>
+        <button type="button" id="clear-site-data">Clear cookies &amp; site data</button>
+      </div>
+      <div class="status" id="privacy-status"></div>
+    </div>
     <footer>
       <button type="button" id="cancel">Cancel</button>
       <button type="submit" class="primary">Save</button>
@@ -111,6 +140,10 @@
   var form = document.getElementById('form');
   var engine = document.getElementById('engine');
   var home = document.getElementById('home');
+  var memorySaver = document.getElementById('memory-saver');
+  var clearHistory = document.getElementById('clear-history');
+  var clearSiteData = document.getElementById('clear-site-data');
+  var privacyStatus = document.getElementById('privacy-status');
   var cancel = document.getElementById('cancel');
 
   function send(message) {
@@ -127,6 +160,7 @@
       }
       engine.value = known ? wanted : 'duckduckgo';
       home.value = settings.home_url || '';
+      memorySaver.checked = settings.memory_saver !== false;
     }
   };
 
@@ -136,13 +170,24 @@
       action: 'settings_save',
       value: JSON.stringify({
         home_url: home.value.trim(),
-        search_engine: engine.value
+        search_engine: engine.value,
+        memory_saver: memorySaver.checked
       })
     });
   });
 
   cancel.addEventListener('click', function () {
     send({ action: 'settings_close' });
+  });
+
+  clearHistory.addEventListener('click', function () {
+    send({ action: 'clear_history' });
+    privacyStatus.textContent = 'History cleared.';
+  });
+
+  clearSiteData.addEventListener('click', function () {
+    send({ action: 'clear_site_data' });
+    privacyStatus.textContent = 'Cookies and site data cleared.';
   });
 
   window.addEventListener('keydown', function (event) {

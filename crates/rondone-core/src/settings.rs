@@ -16,6 +16,9 @@ pub const DEFAULT_HOME: &str = "about:blank";
 pub struct Settings {
     pub home_url: String,
     pub search_engine: SearchEngine,
+    /// Discard background tabs that stay idle for a while to give their memory
+    /// back to the system. They reload when selected again.
+    pub memory_saver: bool,
 }
 
 impl Default for Settings {
@@ -23,6 +26,7 @@ impl Default for Settings {
         Self {
             home_url: DEFAULT_HOME.to_string(),
             search_engine: SearchEngine::DuckDuckGo,
+            memory_saver: true,
         }
     }
 }
@@ -60,6 +64,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.home_url, "about:blank");
         assert_eq!(settings.search_engine, SearchEngine::DuckDuckGo);
+        assert!(settings.memory_saver);
     }
 
     #[test]
@@ -84,6 +89,7 @@ mod tests {
         let settings = Settings::load(&path);
         assert_eq!(settings.search_engine, SearchEngine::Brave);
         assert_eq!(settings.home_url, DEFAULT_HOME);
+        assert!(settings.memory_saver);
         let _ = fs::remove_file(&path);
     }
 
@@ -94,12 +100,13 @@ mod tests {
         let settings = Settings {
             home_url: "https://example.com".into(),
             search_engine: SearchEngine::Startpage,
+            memory_saver: false,
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
         assert_eq!(
             fs::read_to_string(&path).unwrap().trim(),
-            "{\n  \"home_url\": \"https://example.com\",\n  \"search_engine\": \"startpage\"\n}"
+            "{\n  \"home_url\": \"https://example.com\",\n  \"search_engine\": \"startpage\",\n  \"memory_saver\": false\n}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

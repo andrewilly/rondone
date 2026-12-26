@@ -6,6 +6,7 @@ mod chrome;
 mod cli;
 mod console;
 mod icon;
+mod navigation;
 mod secrets;
 mod shortcuts;
 mod smoke;

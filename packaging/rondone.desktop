@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rondone
+Comment=The smallest, fastest cross-platform web browser shell
+Exec=rondone %u
+Icon=rondone
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true

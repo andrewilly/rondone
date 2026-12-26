@@ -13,6 +13,7 @@ pub const CONTENT_INIT_JS: &str = r#"
   if (window.top !== window) return;
 
   var token = '__RONDONE_TOKEN__';
+  var isMac = /Mac/.test(navigator.platform || '');
 
   function send(action, value) {
     try {
@@ -51,6 +52,13 @@ pub const CONTENT_INIT_JS: &str = r#"
       else if (key === 'w') { action = 'close_tab'; }
       else if (key === '[') { action = 'back'; }
       else if (key === ']') { action = 'forward'; }
+      else if (key === 'p') { action = 'print'; }
+      else if (key === 'f') { action = 'find_open'; }
+      else if (key === '=' || key === '+') { action = 'zoom_in'; }
+      else if (key === '-' || key === '_') { action = 'zoom_out'; }
+      else if (key === '0') { action = 'zoom_reset'; }
+      else if (key === 'n' && e.shiftKey) { action = 'new_private_tab'; }
+      else if ((isMac && key === 'y') || (!isMac && key === 'h')) { action = 'open_history'; }
     } else if (e.altKey && !mod) {
       if (key === 'arrowleft') { action = 'back'; }
       else if (key === 'arrowright') { action = 'forward'; }
@@ -62,6 +70,41 @@ pub const CONTENT_INIT_JS: &str = r#"
     e.preventDefault();
     send(action);
   }, true);
+
+  // ---- find in page ------------------------------------------------------
+  // `window.find` scrolls to the next match and keeps the selection, so the
+  // page DOM is never touched. The occurrence count is computed separately
+  // for the status label and is capped to keep huge pages cheap.
+  function findInPage(query, backwards) {
+    var result = { found: false, count: 0 };
+    if (typeof query !== 'string' || !query) return result;
+    try {
+      result.found = window.find(query, false, !!backwards, true, false, true, false);
+    } catch (_) {
+      try {
+        result.found = window.find(query, false, !!backwards, true, false, false, false);
+      } catch (_) {
+        result.found = false;
+      }
+    }
+    try {
+      var text = document.body ? (document.body.innerText || '') : '';
+      if (text.length <= 2000000) {
+        var hay = text.toLowerCase();
+        var needle = query.toLowerCase();
+        var index = 0;
+        var guard = 0;
+        while ((index = hay.indexOf(needle, index)) !== -1) {
+          result.count++;
+          index += needle.length;
+          if (++guard >= 1000) break;
+        }
+      }
+    } catch (_) {}
+    return result;
+  }
+
+  window.__rondoneFind = findInPage;
 
   // ---- credential manager ------------------------------------------------
   // Only https origins and loopback http may store or receive credentials.

@@ -8,8 +8,9 @@
 
 Rondone is a native desktop browser written in Rust. It renders pages with the
 web engine already shipped by the operating system — WebKit on macOS, WebView2
-on Windows, WebKitGTK on Linux — so the whole browser is a **~990 KB** binary
-with no bundled engine to download, patch or update.
+on Windows, WebKitGTK on Linux — so the whole browser is a **~1 MB** binary
+with no bundled engine to download, patch or update. See
+[CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 > Named after the *rondone* (the common swift), the fastest bird in level
 > flight: tiny, built to fly, and always in the air.
@@ -18,14 +19,15 @@ with no bundled engine to download, patch or update.
 
 ## Why Rondone
 
-- **Tiny** — a single ~990 KB executable; the `.app` bundle is about 1.1 MB
+- **Tiny** — a single ~1 MB executable; the `.app` bundle is about 1.2 MB
   on Intel macOS. No Chromium, no Electron, no runtime to ship.
 - **Fast** — the engine is the OS web engine, already in memory on most
   machines; the browser adds a 72 px HTML chrome on top of it.
 - **Native everywhere** — one Rust codebase for macOS (Intel + Apple Silicon),
   Windows and Linux.
-- **Lean by design** — restored tabs stay empty and hidden until picked, panel
-  webviews are destroyed when closed, and state updates are de-duplicated.
+- **Lean by design** — restored tabs create no webview until picked, Memory
+  Saver discards idle background tabs, panel webviews are destroyed when
+  closed, and state updates are de-duplicated.
 - **Private by default** — no telemetry, no accounts, no background services.
 
 ---
@@ -34,14 +36,18 @@ with no bundled engine to download, patch or update.
 
 | Area | What you get |
 |---|---|
-| **Tabs** | Tab strip with new / select / close; per-tab history navigation; `target="_blank"` and `window.open` open a new tab; reopen closed tab (`Cmd/Ctrl+Shift+T`) |
-| **Navigation** | Address bar with URL, host name, `localhost` and search-query resolution; Back / Forward / Reload / Home / Stop; 5 search engines |
-| **Session** | Open tabs and window geometry (size, maximized) restored on the next launch; extra tabs load lazily on first activation |
+| **Tabs** | Tab strip with new / select / close; per-tab history navigation; `target="_blank"` and `window.open` open a new tab; reopen closed tab (`Cmd/Ctrl+Shift+T`); private tabs (`Cmd/Ctrl+Shift+N`) |
+| **Memory Saver** | Background tabs idle for 10 minutes drop their webview and reload when selected again (toggle in Settings, on by default) |
+| **Navigation** | Address bar with URL, host name, `localhost` and search-query resolution, inline autocomplete from history and bookmarks; Back / Forward / Reload / Home / Stop; 5 search engines |
+| **Tools** | Find in page with match count (`Cmd/Ctrl+F`), page zoom (`Cmd/Ctrl` + `+`/`-`/`0`), print (`Cmd/Ctrl+P`), back/forward swipe gestures |
+| **Session** | Open tabs and window geometry (size, position, maximized) restored on the next launch; restored tabs create no webview until first activation |
+| **History** | Every `http`/`https` visit is recorded; history panel (`Cmd/Ctrl+Y` / `Ctrl+H`) opens, removes single entries or clears everything |
 | **Bookmarks** | Star toggle in the toolbar (`Cmd/Ctrl+D`) and a bookmarks panel to open or remove entries |
-| **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with an "Open folder" action |
+| **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with "Open" and "Open folder" actions |
 | **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, forms are filled automatically (most recent account, or the account matching a typed username), and a saved-logins panel fills or removes entries |
-| **Desktop integration** | Window icon and geometry (size, position, maximized) restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
-| **Panels** | Settings (search engine, home page) and bookmarks and downloads panels share one lazily-created overlay webview |
+| **Hardening** | Every page permission request is denied (camera, microphone, geolocation, notifications, clipboard read); non-web schemes are blocked and `mailto:` / `tel:` / `sms:` links are handed to the OS; private tabs never touch history, the vault, the closed-tab stack or the session file |
+| **Desktop integration** | Window icon and geometry restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
+| **Panels** | Settings (search engine, home page, Memory Saver, clear history / site data), bookmarks, history, downloads and saved-logins panels share one lazily-created overlay webview |
 | **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
 | **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
 
@@ -51,10 +57,10 @@ with no bundled engine to download, patch or update.
 
 | Metric | Value |
 |---|---|
-| Release binary, macOS x86_64 (LTO + strip) | 996 KB |
-| Intel-only `.app` bundle | 1.1 MB (zip: 570 KB) |
-| Universal `.app` bundle (x86_64 + arm64) | 2.1 MB (zip: 1.0 MB) |
-| Unit tests | 101 (69 core + 32 shell) |
+| Release binary, macOS x86_64 (LTO + strip) | 1.04 MB (1,085 KB) |
+| Intel-only `.app` bundle | 1.2 MB (zip: 596 KB) |
+| Universal `.app` bundle (x86_64 + arm64) | `lipo` of both slices, built by CI |
+| Unit tests | 119 (76 core + 43 shell) |
 | Clean build from scratch (4 cores) | ~3 minutes |
 
 ### Compared with Safari and Firefox
@@ -64,7 +70,9 @@ with local HTTP pages only: `blank` (empty page) and `page` (169 KB of HTML:
 900 paragraphs, a 300-row table, 3 images). Values 15 s after launch, summing
 resident memory of the main process plus web-content and network helper
 processes (attributed by diffing `ps` snapshots taken before/after launch).
-Chrome was not installed on the test machine.
+Chrome was not installed on the test machine. The table was measured with
+Rondone 0.7.2; 0.8.0 keeps the same process model and adds Memory Saver, which
+releases idle background tabs instead of keeping them resident.
 
 | Browser | Version | Processes | RSS blank | RSS page | CPU first 15 s | Launch to page load |
 |---|---|---|---|---|---|---|
@@ -154,12 +162,20 @@ of uploading a cache every run).
 | `Cmd/Ctrl + R` | Reload |
 | `Cmd/Ctrl + T` | New tab |
 | `Cmd/Ctrl + Shift + T` | Reopen the last closed tab |
+| `Cmd/Ctrl + Shift + N` | New private tab |
 | `Cmd/Ctrl + W` | Close the active tab (closes the window on the last tab) |
 | `Cmd/Ctrl + D` | Bookmark / unbookmark the current page |
+| `Cmd/Ctrl + F` | Find in page (`Enter` / `Shift+Enter` next / previous, `Esc` closes) |
+| `Cmd/Ctrl + P` | Print the current page |
+| `Cmd/Ctrl + +` / `-` / `0` | Zoom in / out / reset |
+| `Cmd/Ctrl + Y` (macOS) / `Ctrl + H` | History panel |
 | `Cmd/Ctrl + [` / `Alt + ←` | Back |
 | `Cmd/Ctrl + ]` / `Alt + →` | Forward |
 | `F11` / `Ctrl+Cmd+F` | Toggle fullscreen |
 | `Esc` | Leave the address bar, stop a loading page, or close a panel |
+
+While typing in the address bar, `↑` / `↓` cycle through the suggestions and
+`Esc` restores the typed text before leaving the field.
 
 Shortcuts work both in the browser chrome and while a web page has focus.
 
@@ -177,7 +193,7 @@ All files live in one per-user directory:
 
 | File | Content |
 |---|---|
-| `settings.json` | `home_url` and `search_engine` (edited from the settings panel) |
+| `settings.json` | `home_url`, `search_engine` and `memory_saver` (edited from the settings panel) |
 | `history.json` | visited `http`/`https` pages, de-duplicated by URL, max 5 000 entries |
 | `bookmarks.json` | bookmarked pages, max 500 entries |
 | `session.json` | open tab URLs (max 16) and window geometry (size, position, maximized) |
@@ -187,7 +203,8 @@ All files live in one per-user directory:
 ```json
 {
   "home_url": "about:blank",
-  "search_engine": "duckduckgo"
+  "search_engine": "duckduckgo",
+  "memory_saver": true
 }
 ```
 
@@ -241,6 +258,19 @@ the parent console when launched from a terminal.
 - **State files** — `settings.json`, `history.json`, `bookmarks.json`,
   `session.json` and `vault.json` are written through a temporary file plus
   rename, so a crash cannot leave a truncated file behind.
+- **Page permissions** — every permission request (camera, microphone,
+  geolocation, notifications, clipboard read, sensors, …) is answered with
+  *deny*; pages never receive clipboard read access either.
+- **Navigation policy** — only `http`, `https`, `file`, `about`, `data`, `blob`
+  and `javascript` navigations are allowed inside a page. `mailto:`, `tel:` and
+  `sms:` links are handed to the operating system (length- and control-character
+  checked); every other scheme is blocked. New-window requests never spawn
+  engine windows: they reopen as tabs only for web URLs.
+- **Private tabs** — built on an incognito webview; they never record history,
+  never exchange credentials with the vault, never enter the closed-tab stack or
+  the saved session, and links opened from them stay private.
+- **Memory Saver** — idle background tabs are discarded by dropping their
+  webview (the web process exits); the tab reloads from its URL when picked.
 - **No network code of our own** — all HTTP(S), cookies, TLS and certificate
   handling is delegated to the OS web engine.
 
@@ -252,6 +282,7 @@ the parent console when launched from a terminal.
 crates/
   rondone-core/       Pure logic, no platform code, fully unit tested
     search.rs           address resolution, search engines, tab labels
+    suggest.rs          address bar suggestions from history and bookmarks
     settings.rs         settings.json
     history.rs          history.json
     bookmarks.rs        bookmarks.json
@@ -261,15 +292,17 @@ crates/
     paths.rs            per-OS config and downloads directories (no dirs crate)
     fsutil.rs           atomic file writes
   rondone/            Desktop shell
-    app.rs              winit event loop, tabs, chrome, panel overlay, IPC
+    app.rs              winit event loop, tabs, chrome, panels, IPC, Memory Saver
+    navigation.rs       navigation policy: allowed schemes, OS hand-off, new-window rule
     smoke.rs            pure state machine driving the --smoke run
-    chrome.html         tab strip + toolbar (72 px total)
-    settings.html       settings panel
+    chrome.html         tab strip + toolbar + find bar (72 px, 104 px with find bar)
+    settings.html       settings panel (engine, home, Memory Saver, privacy actions)
     bookmarks.html      bookmarks panel
+    history.html        history panel
     downloads.html      downloads panel
     credentials.html    saved-logins panel
     shortcuts.rs        script injected into pages (token-authenticated),
-                        login form detection, autofill and capture
+                        shortcuts, find-in-page, login form detection, autofill and capture
     secrets.rs          vault.key creation (0600) and key loading
     icon.rs             window icon embedded as raw RGBA
     build.rs            Windows resource embedding (icon.ico, version metadata)
@@ -278,21 +311,33 @@ crates/
 scripts/
   package-macos.sh      macOS .app + zip builder (universal or single-arch)
   make-icon.py          procedural icon renderer (RGBA / PNG, no image libraries)
+packaging/
+  rondone.desktop       freedesktop launcher entry for Linux desktops
+CHANGELOG.md            release notes
 ```
 
 Design notes:
 
 - **One webview per tab**, added as a child of the window content view
-  (`build_as_child`); inactive tabs are hidden with `set_visible(false)`; closing
-  a tab drops its webview, which removes it from the window.
+  (`build_as_child`); inactive tabs are hidden with `set_visible(false)`;
+  closing or discarding a tab drops its webview, which removes it from the
+  window and lets the web process exit.
+- **Memory Saver** — a single wake-up timer is scheduled for the earliest idle
+  background tab; when it fires the tab webview is dropped and its URL kept as
+  the pending load for the next activation. No polling while nothing is due.
+- **Chrome overlays inside the chrome view** — the find bar appears as a third
+  chrome row (the page viewport shrinks by 32 px while it is open); the load
+  failure notice and the save-password prompt float inside the toolbar row.
 - **Chrome as HTML** — the tab strip and toolbar are ordinary HTML/CSS/JS in a
   dedicated webview: no extra binary size, automatic theme and DPI handling.
 - **Panel overlay** — one lazily created webview hosts settings, bookmarks or
   downloads; it is destroyed when closed so no web process is kept alive.
-- **Lazy restore** — tabs restored from `session.json` stay hidden and empty
-  until first activation: no page load and no network until you pick them.
-- **Loading watchdog** — a 15 s timer clears the loading indicator when a
-  navigation never commits (DNS or TLS failures produce no load events).
+- **Lazy restore** — tabs restored from `session.json` create no webview at
+  all until first activation: no process, no page load and no network until
+  you pick them.
+- **Loading watchdog** — a 15 s timer clears the loading indicator and shows a
+  retry notice when a navigation never commits (DNS or TLS failures produce no
+  load events).
 - **State push caching** — the chrome receives one JSON blob; identical blobs
   are not re-sent until the chrome page reports ready after a reload.
 - **Icon without assets** — `scripts/make-icon.py` draws the icon with signed
@@ -304,8 +349,8 @@ Design notes:
 ## Testing
 
 ```sh
-cargo test --workspace                    # 80 unit tests
-cargo clippy --workspace --all-targets
+cargo test --workspace                    # 119 unit tests
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
@@ -330,29 +375,40 @@ on the Windows runner in CI.
 
 ## Known limitations
 
-- One window per process; no tab reordering, dragging or tear-off
-- No extensions
+- One window per process; no tab reordering, dragging or tear-off; launching the
+  app twice opens two independent windows (no single-instance handoff)
+- No extensions and no ad/tracker blocking
+- Memory Saver cannot tell whether a hidden tab is playing audio: an idle
+  background tab that is producing sound is discarded like any other
 - Saved credentials: autofill picks the most recent account for an origin, or
   the saved account whose username is already typed in the form; the panel does
   not add or edit credentials (saving happens from the toolbar prompt)
 - The vault key is a 0600 file in the config directory (no OS keychain
   integration), so anyone who can read your user profile can decrypt the vault
 - No master password and no credential sync
-- Windows binaries embed the `.exe` icon and version metadata in the CI build;
-  Linux executables have no icon metadata (desktop files are not shipped yet)
-- Bookmarks panel only opens/removes entries (no search, rename or folders)
-- Downloads panel has no progress indicator and covers the current session only
-- On Linux only X11/XWayland is supported (wry child webviews)
+- No import of history/bookmarks from other browsers
+- Bookmarks and history panels open/remove/clear entries but have no search box
+- Downloads panel has no progress indicator (the engine does not report bytes
+  through `wry`) and covers the current session only; downloads from a private
+  tab still appear in that in-memory list
+- The load-failure notice triggers only when a requested navigation does not
+  commit within 15 s; it is not a full error page with diagnostics
+- macOS bundles are ad-hoc signed, not notarized; Windows binaries embed the
+  `.exe` icon and version metadata in the CI build
+- Linux: only X11/XWayland is supported (wry child webviews); a desktop entry is
+  provided in `packaging/rondone.desktop` but no AppImage is built yet
 - The Apple Silicon slice of the universal bundle is cross-compiled on Intel
   hardware and exercised only by the CI build, not by an interactive session
 
 ## Roadmap
 
-- History panel with search
+- Native chrome process to drop the second WebContent process (~50 MB)
+- Ad/tracker blocking through native WebKit content blockers (opt-in)
 - Download progress and persisted download list
+- Single-instance handoff and import from Safari/Chrome/Firefox
 - Master password or OS keychain for the vault key
-- Address bar suggestions from history and bookmarks
-- Tabs: session-wide closed-tab stack, middle-click close
+- History and bookmarks panel search; middle-click tab close
+- Linux AppImage, Windows installer and macOS notarization
 
 ## Contributing
 

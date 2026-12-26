@@ -247,6 +247,101 @@
   #reload .stop-icon { display: none; }
   body.loading #reload .reload-icon { display: none; }
   body.loading #reload .stop-icon { display: block; }
+  .tab.private .title { font-style: italic; }
+  #zoom {
+    flex: 0 0 auto;
+    margin: 0 2px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  #zoom[hidden] { display: none; }
+  #load-failed {
+    position: absolute;
+    right: 8px;
+    top: 6px;
+    z-index: 11;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 6px 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--field);
+    font-size: 12px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, .18);
+  }
+  #load-failed[hidden] { display: none; }
+  #load-failed button {
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    cursor: default;
+  }
+  #load-failed button.primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    #load-failed button.primary { color: #10131a; }
+  }
+  #findbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 8px;
+    border-top: 1px solid var(--border);
+  }
+  #findbar[hidden] { display: none; }
+  #find-input {
+    flex: 0 1 280px;
+    min-width: 80px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--field);
+    color: var(--fg);
+    font: inherit;
+    outline: none;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  #find-input:focus { border-color: var(--accent); }
+  #find-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #findbar button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 15px;
+    line-height: 1;
+    cursor: default;
+  }
+  #findbar button:hover { background: var(--hover); }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes progress {
     0% { transform: translateX(-100%) scaleX(.35); }
@@ -285,6 +380,10 @@
       <input id="address" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
              placeholder="Search or enter address" aria-label="Address">
     </form>
+    <span id="zoom" hidden></span>
+    <button class="icon" id="history" title="History" aria-label="History">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+    </button>
     <button class="icon" id="bookmark" title="Bookmark this page" aria-label="Bookmark this page">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14 2 9.27l6.91-1.01z"/></svg>
     </button>
@@ -309,7 +408,20 @@
       <button id="credential-save" class="primary">Save</button>
       <button id="credential-dismiss">Never</button>
     </div>
+    <div id="load-failed" hidden>
+      <span>Page didn't load</span>
+      <button id="retry" class="primary">Retry</button>
+      <button id="load-failed-dismiss" aria-label="Dismiss">&times;</button>
+    </div>
     <div id="progress"></div>
+  </div>
+  <div id="findbar" hidden>
+    <input id="find-input" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
+           placeholder="Find in page" aria-label="Find in page">
+    <span id="find-status" aria-live="polite"></span>
+    <button id="find-prev" title="Previous (Shift+Enter)" aria-label="Previous match">&#8249;</button>
+    <button id="find-next" title="Next (Enter)" aria-label="Next match">&#8250;</button>
+    <button id="find-close" title="Close (Esc)" aria-label="Close find bar">&times;</button>
   </div>
 </div>
 <script>
@@ -325,7 +437,12 @@
     canBack: false,
     canForward: false,
     bookmarked: false,
-    credentialPrompt: null
+    credentialPrompt: null,
+    zoom: 100,
+    findOpen: false,
+    findQuery: '',
+    findStatus: '',
+    loadFailed: false
   };
   var tabsEl = document.getElementById('tabs');
   var address = document.getElementById('address');
@@ -334,6 +451,8 @@
   var reload = document.getElementById('reload');
   var home = document.getElementById('home');
   var newTab = document.getElementById('new-tab');
+  var historyBtn = document.getElementById('history');
+  var zoomEl = document.getElementById('zoom');
   var bookmark = document.getElementById('bookmark');
   var bookmarks = document.getElementById('bookmarks');
   var downloads = document.getElementById('downloads');
@@ -345,9 +464,26 @@
   var credentialText = document.getElementById('credential-text');
   var credentialSave = document.getElementById('credential-save');
   var credentialDismiss = document.getElementById('credential-dismiss');
+  var loadFailed = document.getElementById('load-failed');
+  var retry = document.getElementById('retry');
+  var loadFailedDismiss = document.getElementById('load-failed-dismiss');
+  var findbar = document.getElementById('findbar');
+  var findInput = document.getElementById('find-input');
+  var findStatus = document.getElementById('find-status');
+  var findPrev = document.getElementById('find-prev');
+  var findNext = document.getElementById('find-next');
+  var findClose = document.getElementById('find-close');
+  var isMac = /Mac/.test(navigator.platform || '');
   // True while the user is editing the address bar: page or tab updates must
   // not overwrite the text being typed.
   var addressDirty = false;
+  var typedPrefix = '';
+  var suggestions = [];
+  var suggestIndex = -1;
+  var suggestTimer = 0;
+  var findTimer = 0;
+  var lastTabsKey = '';
+  var lastFindOpen = false;
 
   function send(message) {
     try { window.ipc.postMessage(JSON.stringify(message)); } catch (_) {}
@@ -368,10 +504,13 @@
   }
 
   function renderTabs() {
+    var key = JSON.stringify(state.tabs) + '|' + String(state.activeId);
+    if (key === lastTabsKey) return;
+    lastTabsKey = key;
     tabsEl.textContent = '';
     state.tabs.forEach(function (tab) {
       var el = document.createElement('div');
-      el.className = 'tab' + (tab.id === state.activeId ? ' active' : '');
+      el.className = 'tab' + (tab.id === state.activeId ? ' active' : '') + (tab.private ? ' private' : '');
       el.setAttribute('data-tab', String(tab.id));
       el.setAttribute('role', 'tab');
       el.title = tab.title || '';
@@ -404,6 +543,12 @@
     });
   }
 
+  function focusFind() {
+    if (findbar.hidden) return;
+    findInput.focus();
+    findInput.select();
+  }
+
   function render() {
     renderTabs();
     if (!addressDirty) {
@@ -412,21 +557,69 @@
         ? (state.url === 'about:blank' ? '' : state.url)
         : prettyUrl(state.url);
     }
-    address.placeholder = state.loading ? 'Loading\u2026' : 'Search or enter address';
+    var active = null;
+    for (var i = 0; i < state.tabs.length; i++) {
+      if (state.tabs[i].id === state.activeId) { active = state.tabs[i]; break; }
+    }
+    var isPrivate = !!(active && active.private);
+    address.placeholder = isPrivate
+      ? 'Private tab \u2014 not saved to history'
+      : (state.loading ? 'Loading\u2026' : 'Search or enter address');
     back.disabled = !state.canBack;
     forward.disabled = !state.canForward;
     lock.classList.toggle('visible', state.url.indexOf('https://') === 0);
     bookmark.classList.toggle('on', !!state.bookmarked);
     bookmark.title = state.bookmarked ? 'Remove bookmark' : 'Bookmark this page';
+    var zoom = (typeof state.zoom === 'number' && state.zoom > 0) ? state.zoom : 100;
+    zoomEl.hidden = zoom === 100;
+    zoomEl.textContent = zoom + '%';
     var prompt = state.credentialPrompt;
     credentialPrompt.hidden = !prompt;
     if (prompt) {
       credentialText.textContent = 'Save password for ' + prompt.origin
         + (prompt.username ? ' (' + prompt.username + ')' : '') + '?';
     }
+    loadFailed.hidden = !(state.loadFailed && !prompt);
     reload.title = state.loading ? 'Stop' : 'Reload';
     reload.setAttribute('aria-label', reload.title);
     document.body.classList.toggle('loading', !!state.loading);
+
+    findbar.hidden = !state.findOpen;
+    if (state.findOpen) {
+      if (document.activeElement !== findInput && findInput.value !== state.findQuery) {
+        findInput.value = state.findQuery || '';
+      }
+      findStatus.textContent = state.findStatus || '';
+    } else {
+      findInput.value = '';
+      findStatus.textContent = '';
+    }
+    if (state.findOpen && !lastFindOpen) focusFind();
+    lastFindOpen = !!state.findOpen;
+  }
+
+  function applyInlineCompletion() {
+    var typed = typedPrefix.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    if (!typed) return;
+    var lower = typed.toLowerCase();
+    for (var i = 0; i < suggestions.length; i++) {
+      var url = suggestions[i] && suggestions[i].url ? suggestions[i].url : '';
+      var display = prettyUrl(url);
+      if (display && display.length > typed.length && display.toLowerCase().indexOf(lower) === 0) {
+        address.value = display;
+        address.setSelectionRange(typed.length, display.length);
+        return;
+      }
+    }
+  }
+
+  function requestSuggestions() {
+    var query = typedPrefix.trim();
+    if (!query || document.activeElement !== address) {
+      suggestions = [];
+      return;
+    }
+    send({ action: 'suggest', value: query });
   }
 
   window.__rondone = {
@@ -443,6 +636,13 @@
     },
     blurAddress: function () {
       if (document.activeElement === address) address.blur();
+    },
+    focusFind: focusFind,
+    suggestions: function (query, list) {
+      if (!addressDirty || document.activeElement !== address) return;
+      if (query !== typedPrefix.trim()) return;
+      suggestions = Array.isArray(list) ? list : [];
+      applyInlineCompletion();
     }
   };
 
@@ -450,37 +650,91 @@
     event.preventDefault();
     var value = address.value.trim();
     if (!value) return;
+    addressDirty = false;
     address.blur();
     send({ action: 'navigate', value: value });
   });
 
   address.addEventListener('focus', function () {
     addressDirty = false;
-    address.value = state.url === 'about:blank' ? '' : state.url;
+    suggestions = [];
+    suggestIndex = -1;
+    typedPrefix = state.url === 'about:blank' ? '' : state.url;
+    address.value = typedPrefix;
     address.select();
   });
 
   address.addEventListener('input', function () {
     addressDirty = true;
+    typedPrefix = address.value;
+    suggestions = [];
+    suggestIndex = -1;
+    clearTimeout(suggestTimer);
+    suggestTimer = setTimeout(requestSuggestions, 110);
   });
 
   address.addEventListener('blur', function () {
     addressDirty = false;
+    suggestions = [];
+    suggestIndex = -1;
+    clearTimeout(suggestTimer);
     render();
   });
+
+  function pickSuggestion(step) {
+    if (!suggestions.length) return;
+    if (suggestIndex < 0) {
+      suggestIndex = step > 0 ? 0 : suggestions.length - 1;
+    } else {
+      suggestIndex = (suggestIndex + step + suggestions.length) % suggestions.length;
+    }
+    var url = suggestions[suggestIndex] && suggestions[suggestIndex].url ? suggestions[suggestIndex].url : '';
+    var display = prettyUrl(url);
+    if (!display) return;
+    address.value = display;
+    address.setSelectionRange(display.length, display.length);
+    typedPrefix = display;
+    addressDirty = true;
+  }
 
   back.addEventListener('click', function () { send({ action: 'back' }); });
   forward.addEventListener('click', function () { send({ action: 'forward' }); });
   reload.addEventListener('click', function () { send({ action: state.loading ? 'stop' : 'reload' }); });
   home.addEventListener('click', function () { send({ action: 'home' }); });
   newTab.addEventListener('click', function () { send({ action: 'new_tab' }); });
+  historyBtn.addEventListener('click', function () { send({ action: 'open_history' }); });
   bookmark.addEventListener('click', function () { send({ action: 'toggle_bookmark' }); });
   credentialSave.addEventListener('click', function () { send({ action: 'credential_save' }); });
   credentialDismiss.addEventListener('click', function () { send({ action: 'credential_dismiss' }); });
+  retry.addEventListener('click', function () { send({ action: 'reload' }); });
+  loadFailedDismiss.addEventListener('click', function () { send({ action: 'load_failed_dismiss' }); });
   bookmarks.addEventListener('click', function () { send({ action: 'open_bookmarks' }); });
   downloads.addEventListener('click', function () { send({ action: 'open_downloads' }); });
   credentials.addEventListener('click', function () { send({ action: 'open_credentials' }); });
   settings.addEventListener('click', function () { send({ action: 'open_settings' }); });
+
+  findInput.addEventListener('input', function () {
+    clearTimeout(findTimer);
+    var value = findInput.value;
+    findTimer = setTimeout(function () {
+      send({ action: 'find_query', value: value });
+    }, 120);
+  });
+
+  findInput.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      send({ action: event.shiftKey ? 'find_prev' : 'find_next', value: findInput.value });
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      send({ action: 'find_close' });
+    }
+  });
+
+  findPrev.addEventListener('click', function () { send({ action: 'find_prev', value: findInput.value }); });
+  findNext.addEventListener('click', function () { send({ action: 'find_next', value: findInput.value }); });
+  findClose.addEventListener('click', function () { send({ action: 'find_close' }); });
 
   window.addEventListener('keydown', function (event) {
     var mod = event.metaKey || event.ctrlKey;
@@ -498,9 +752,41 @@
       if (key === 'w') { event.preventDefault(); send({ action: 'close_tab' }); return; }
       if (key === '[') { event.preventDefault(); send({ action: 'back' }); return; }
       if (key === ']') { event.preventDefault(); send({ action: 'forward' }); return; }
+      if (key === 'p') { event.preventDefault(); send({ action: 'print' }); return; }
+      if (key === 'f') { event.preventDefault(); send({ action: 'find_open' }); return; }
+      if (key === '=' || key === '+') { event.preventDefault(); send({ action: 'zoom_in' }); return; }
+      if (key === '-' || key === '_') { event.preventDefault(); send({ action: 'zoom_out' }); return; }
+      if (key === '0') { event.preventDefault(); send({ action: 'zoom_reset' }); return; }
+      if (key === 'n' && event.shiftKey) { event.preventDefault(); send({ action: 'new_private_tab' }); return; }
+      if ((isMac && key === 'y') || (!isMac && key === 'h')) {
+        event.preventDefault();
+        send({ action: 'open_history' });
+        return;
+      }
     }
-    if (event.key === 'Escape' && document.activeElement === address) {
-      address.blur();
+    if (document.activeElement === address) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        pickSuggestion(1);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        pickSuggestion(-1);
+        return;
+      }
+      if (event.key === 'Escape') {
+        if (address.value !== typedPrefix) {
+          event.preventDefault();
+          address.value = typedPrefix;
+          suggestions = [];
+          suggestIndex = -1;
+          address.select();
+        } else {
+          address.blur();
+        }
+        return;
+      }
     }
   });
 

@@ -123,10 +123,13 @@ jobs:
           name: Rondone ${{ github.ref_name }}
           generate_release_notes: true
           body: |
-            **Rondone ${{ github.ref_name }} — first public release**
+            **Rondone ${{ github.ref_name }}**
 
-            A tiny (~900 KB) cross-platform web browser shell written in Rust, rendering with
+            A tiny (~1 MB) cross-platform web browser shell written in Rust, rendering with
             the web engine already shipped by the operating system (WebKit, WebView2, WebKitGTK).
+
+            See the [CHANGELOG](https://github.com/andrewilly/rondone/blob/main/CHANGELOG.md)
+            for everything that changed in this release.
 
             ### Downloads
             - `rondone-*-macos-universal.zip` — macOS app bundle (Intel + Apple Silicon), unzip and drag `Rondone.app` to Applications
@@ -135,8 +138,10 @@ jobs:
             - `SHA256SUMS.txt` — checksums of the assets above
 
             ### Highlights
-            - Tabs with session restore (lazy loading of restored tabs), bookmarks, downloads panel, settings panel
-            - Token-authenticated page IPC, sanitised download paths, atomic state files
-            - `Cmd/Ctrl` shortcuts, fullscreen, stop/reload, reopen closed tab
+            - Tabs with lazy session restore and Memory Saver (idle background tabs release their memory)
+            - Private tabs, find in page, page zoom, print, back/forward swipe gestures
+            - History, bookmarks, downloads and saved-logins panels plus an encrypted credential vault
+            - Address bar inline autocomplete from history and bookmarks; 5 search engines
+            - Hardened page webviews: permissions denied, non-web schemes blocked, external links handed to the OS
           files: |
             release-assets/*

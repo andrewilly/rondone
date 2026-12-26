@@ -95,6 +95,13 @@ impl History {
         self.entries.clear();
     }
 
+    /// Drop the entry for `url`. Returns `true` when an entry was removed.
+    pub fn remove(&mut self, url: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.url != url);
+        self.entries.len() != before
+    }
+
     fn trim(&mut self) {
         if self.entries.len() > self.limit {
             let excess = self.entries.len() - self.limit;
@@ -174,6 +181,17 @@ mod tests {
                 "https://e4.example"
             ]
         );
+    }
+
+    #[test]
+    fn remove_drops_only_the_matching_entry() {
+        let mut history = History::default();
+        history.record("https://a.example", "A", 1);
+        history.record("https://b.example", "B", 2);
+        assert!(history.remove("https://a.example"));
+        assert!(!history.remove("https://a.example"));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.entries()[0].url, "https://b.example");
     }
 
     #[test]

@@ -10,8 +10,8 @@ use rondone_core::session::is_restorable;
 use rondone_core::settings::DEFAULT_HOME;
 use rondone_core::vault::{is_allowed_origin, MAX_PASSWORD_LEN, MAX_USERNAME_LEN};
 use rondone_core::{
-    display_label, file_name_from_url, resolve_input, sanitize_filename, unique_path, Bookmarks,
-    History, SearchEngine, Session, Settings, Vault, WindowPosition, WindowState,
+    display_label, file_name_from_url, resolve_input, sanitize_filename, suggest, unique_path,
+    Bookmarks, History, SearchEngine, Session, Settings, Vault, WindowPosition, WindowState,
 };
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -20,11 +20,17 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{Rect, WebView, WebViewBuilder};
+use wry::{
+    BackgroundThrottlingPolicy, NewWindowResponse, PermissionResponse, Rect, WebView,
+    WebViewBuilder,
+};
 
-use crate::chrome::{BOOKMARKS_HTML, CHROME_HTML, CREDENTIALS_HTML, DOWNLOADS_HTML, SETTINGS_HTML};
+use crate::chrome::{
+    BOOKMARKS_HTML, CHROME_HTML, CREDENTIALS_HTML, DOWNLOADS_HTML, HISTORY_HTML, SETTINGS_HTML,
+};
 use crate::cli::Cli;
 use crate::icon;
+use crate::navigation::{self, NavigationDecision};
 use crate::secrets;
 use crate::shortcuts::content_init_script;
 use crate::smoke::{self, Smoke};
@@ -36,6 +42,8 @@ pub const TOOLBAR_HEIGHT: f64 = 40.0;
 pub const TAB_BAR_HEIGHT: f64 = 32.0;
 /// Total height reserved for Rondone's own chrome (tab strip + toolbar).
 pub const CHROME_HEIGHT: f64 = TAB_BAR_HEIGHT + TOOLBAR_HEIGHT;
+/// Height of the find bar row, shown under the toolbar while searching.
+pub const FIND_BAR_HEIGHT: f64 = 32.0;
 
 const DEFAULT_WIDTH: f64 = 1200.0;
 const DEFAULT_HEIGHT: f64 = 800.0;
@@ -51,6 +59,14 @@ const LOAD_COMMIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLOSED_TABS: usize = 10;
 /// How many download entries the in-memory list keeps.
 const MAX_DOWNLOAD_RECORDS: usize = 50;
+/// How long a background tab may stay idle before its webview is discarded.
+const MEMORY_SAVER_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Zoom step and bounds for the page zoom shortcuts.
+const ZOOM_STEP: f64 = 1.1;
+const MIN_ZOOM: f64 = 0.5;
+const MAX_ZOOM: f64 = 3.0;
+/// History entries sent to the history panel (newest first).
+const HISTORY_PANEL_LIMIT: usize = 500;
 
 pub type TabId = u64;
 
@@ -71,6 +87,12 @@ struct IpcMessage {
 struct SettingsPayload {
     home_url: String,
     search_engine: String,
+    #[serde(default = "default_memory_saver")]
+    memory_saver: bool,
+}
+
+fn default_memory_saver() -> bool {
+    true
 }
 
 impl SettingsPayload {
@@ -86,13 +108,14 @@ impl SettingsPayload {
                 home.to_string()
             },
             search_engine: engine,
+            memory_saver: self.memory_saver,
         }
     }
 }
 
 /// Actions a web page is allowed to trigger (keyboard shortcuts and
 /// `target="_blank"`). Anything else is ignored.
-const CONTENT_ACTIONS: [&str; 12] = [
+const CONTENT_ACTIONS: [&str; 19] = [
     "focus_address",
     "reload",
     "stop",
@@ -100,11 +123,18 @@ const CONTENT_ACTIONS: [&str; 12] = [
     "forward",
     "close_tab",
     "new_tab",
+    "new_private_tab",
     "reopen_tab",
     "toggle_fullscreen",
     "toggle_bookmark",
     "credentials_lookup",
     "credentials_capture",
+    "zoom_in",
+    "zoom_out",
+    "zoom_reset",
+    "print",
+    "find_open",
+    "open_history",
 ];
 
 /// Which panel the overlay webview is currently showing.
@@ -112,6 +142,7 @@ const CONTENT_ACTIONS: [&str; 12] = [
 enum OverlayKind {
     Settings,
     Bookmarks,
+    History,
     Downloads,
     Credentials,
 }
@@ -129,6 +160,8 @@ struct DownloadRecord {
     name: String,
     url: String,
     status: DownloadStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 /// Credential captured from a login form; held only until the user answers the
@@ -164,6 +197,7 @@ struct TabView {
     title: String,
     url: String,
     loading: bool,
+    private: bool,
 }
 
 /// State rendered by the browser chrome.
@@ -179,6 +213,11 @@ struct ChromeView {
     can_forward: bool,
     bookmarked: bool,
     credential_prompt: Option<CredentialPromptView>,
+    zoom: u32,
+    find_open: bool,
+    find_query: String,
+    find_status: String,
+    load_failed: bool,
 }
 
 /// Events delivered to the winit event loop from webview callbacks.
@@ -196,18 +235,29 @@ pub enum UserEvent {
     SmokeTimeout,
     DownloadStarted { url: String, path: PathBuf },
     DownloadFinished { url: String, ok: bool },
+    ExternalUrl(String),
+    NewWindowRequested { tab: TabId, url: String },
+    FindResult { seq: u64, value: String },
 }
 
 struct Tab {
     id: TabId,
-    webview: WebView,
+    /// Page webview. `None` while a restored tab waits to be loaded for the
+    /// first time, or after the Memory Saver discarded its idle webview.
+    webview: Option<WebView>,
     url: String,
     title: String,
     loading: bool,
     can_back: bool,
     can_forward: bool,
-    /// URL restored from the last session, loaded the first time the tab is shown.
+    load_failed: bool,
+    /// URL to load the next time the tab is shown (never persisted in `url`).
     pending_url: Option<String>,
+    private: bool,
+    zoom: f64,
+    /// Instant the tab last became active, or stopped being active: the
+    /// Memory Saver measures background idle time from here.
+    last_active: Instant,
 }
 
 impl Tab {
@@ -258,6 +308,10 @@ pub struct App {
     /// Wall-clock instant after which a navigation that never committed is
     /// considered failed. Only armed for navigations requested by the shell.
     loading_deadline: Option<Instant>,
+    find_open: bool,
+    find_query: String,
+    find_status: String,
+    find_seq: u64,
 }
 
 /// Entry point used by `main`: builds the event loop and runs the app.
@@ -362,6 +416,10 @@ pub fn run(cli: &Cli) -> u8 {
         chrome_ready: false,
         last_state_json: String::new(),
         loading_deadline: None,
+        find_open: false,
+        find_query: String::new(),
+        find_status: String::new(),
+        find_seq: 0,
     };
 
     if let Err(err) = event_loop.run_app(&mut app) {
@@ -407,6 +465,16 @@ fn init_platform() -> Result<(), String> {
 
 /// Split the window area into the chrome (tab strip + toolbar) and the page.
 pub fn layout_bounds(size: PhysicalSize<u32>, scale_factor: f64) -> (Rect, Rect) {
+    layout_bounds_for(size, scale_factor, false)
+}
+
+/// Same as [`layout_bounds`], with an optional extra row under the toolbar
+/// (the find bar) carved out of the page area.
+pub fn layout_bounds_for(
+    size: PhysicalSize<u32>,
+    scale_factor: f64,
+    find_bar: bool,
+) -> (Rect, Rect) {
     let scale = if scale_factor > 0.0 {
         scale_factor
     } else {
@@ -414,7 +482,8 @@ pub fn layout_bounds(size: PhysicalSize<u32>, scale_factor: f64) -> (Rect, Rect)
     };
     let width = (size.width as f64 / scale).max(1.0);
     let height = (size.height as f64 / scale).max(1.0);
-    let chrome_height = CHROME_HEIGHT.min(height);
+    let extra = if find_bar { FIND_BAR_HEIGHT } else { 0.0 };
+    let chrome_height = (CHROME_HEIGHT + extra).min(height);
 
     let chrome = Rect {
         position: LogicalPosition::new(0.0, 0.0).into(),
@@ -425,6 +494,48 @@ pub fn layout_bounds(size: PhysicalSize<u32>, scale_factor: f64) -> (Rect, Rect)
         size: LogicalSize::new(width, (height - chrome_height).max(1.0)).into(),
     };
     (chrome, content)
+}
+
+/// Zoom factor after one zoom action: `direction` > 0 zooms in, < 0 zooms out
+/// and 0 resets. Rounded to whole percentages so repeated steps stay stable.
+fn zoom_step(current: f64, direction: i32) -> f64 {
+    let next = match direction.signum() {
+        1 => (current * ZOOM_STEP).min(MAX_ZOOM),
+        -1 => (current / ZOOM_STEP).max(MIN_ZOOM),
+        _ => 1.0,
+    };
+    (next * 100.0).round() / 100.0
+}
+
+/// Turn the JSON value returned by the page find helper into the short status
+/// label shown in the find bar.
+fn find_status_from_result(raw: &str) -> String {
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let value = match value {
+        Some(serde_json::Value::String(text)) => {
+            serde_json::from_str::<serde_json::Value>(&text).ok()
+        }
+        other => other,
+    };
+    let Some(value) = value else {
+        return String::new();
+    };
+    if value.is_null() {
+        return String::new();
+    }
+    let found = value
+        .get("found")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let count = value.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+    if count == 0 && !found {
+        return "No matches".to_string();
+    }
+    match count {
+        0 => "Match found".to_string(),
+        1 => "1 match".to_string(),
+        n => format!("{n} matches"),
+    }
 }
 
 /// Push a closed tab URL on the reopen stack (bounded, consecutive duplicates ignored).
@@ -439,6 +550,19 @@ fn remember_closed_tab(closed: &mut Vec<String>, url: &str) {
     if closed.len() > MAX_CLOSED_TABS {
         closed.remove(0);
     }
+}
+
+/// Whether a background tab is a candidate for the Memory Saver: it must
+/// have a live webview, hold no pending URL, be idle (not loading) and point
+/// at a page that can be reloaded when the tab is picked again.
+fn is_memory_saver_candidate(
+    is_active: bool,
+    has_webview: bool,
+    has_pending_url: bool,
+    loading: bool,
+    url: &str,
+) -> bool {
+    !is_active && has_webview && !has_pending_url && !loading && is_restorable(url)
 }
 
 /// Whether a saved window position overlaps a monitor enough to be usable.
@@ -545,7 +669,7 @@ impl App {
 
     fn content_bounds(&self) -> Option<Rect> {
         let window = self.window.as_ref()?;
-        Some(layout_bounds(window.inner_size(), window.scale_factor()).1)
+        Some(layout_bounds_for(window.inner_size(), window.scale_factor(), self.find_open).1)
     }
 
     fn create_ui(
@@ -598,9 +722,7 @@ impl App {
             let restored = self.session.tabs.clone();
             self.create_tab(&restored[0], true)?;
             for url in restored.iter().skip(1) {
-                if let Err(err) = self.create_lazy_tab(url) {
-                    eprintln!("rondone: cannot restore tab {url}: {err}");
-                }
+                self.create_lazy_tab(url);
             }
             self.log(format_args!(
                 "restored {} tab(s) from session",
@@ -621,18 +743,22 @@ impl App {
         start_url: Option<&str>,
         visible: bool,
         id: TabId,
+        private: bool,
     ) -> Result<WebView, Box<dyn std::error::Error>> {
         let window = self
             .window
             .clone()
             .ok_or("cannot create a tab before the window")?;
-        let (_, content_bounds) = layout_bounds(window.inner_size(), window.scale_factor());
+        let (_, content_bounds) =
+            layout_bounds_for(window.inner_size(), window.scale_factor(), self.find_open);
 
         let ipc_proxy = self.proxy.clone();
         let title_proxy = self.proxy.clone();
         let load_proxy = self.proxy.clone();
         let downloads_proxy = self.proxy.clone();
         let downloads_started_proxy = self.proxy.clone();
+        let nav_proxy = self.proxy.clone();
+        let new_window_proxy = self.proxy.clone();
         let downloads_dir = self.downloads_dir.clone();
 
         let mut builder = WebViewBuilder::new()
@@ -675,8 +801,33 @@ impl App {
             })
             .with_download_completed_handler(move |url, _path, ok| {
                 let _ = downloads_proxy.send_event(UserEvent::DownloadFinished { url, ok });
+            })
+            // Pages never get camera, microphone, location, notifications or
+            // clipboard access: every permission request is refused.
+            .with_permission_handler(|_kind| PermissionResponse::Deny)
+            // Horizontal swipe goes back/forward on the platforms that
+            // support it (macOS trackpad, touch screens).
+            .with_back_forward_navigation_gestures(true)
+            // Hidden tabs stop their timers until they are shown again.
+            .with_background_throttling(BackgroundThrottlingPolicy::Suspend)
+            .with_navigation_handler(move |url| match navigation::navigation_decision(&url) {
+                NavigationDecision::Allow => true,
+                NavigationDecision::Block => false,
+                NavigationDecision::OpenExternal(url) => {
+                    let _ = nav_proxy.send_event(UserEvent::ExternalUrl(url));
+                    false
+                }
+            })
+            // `window.open`/`target="_blank"` never spawn engine windows: the
+            // request is refused here and reopened as a regular Rondone tab.
+            .with_new_window_req_handler(move |url, _features| {
+                let _ = new_window_proxy.send_event(UserEvent::NewWindowRequested { tab: id, url });
+                NewWindowResponse::Deny
             });
 
+        if private {
+            builder = builder.with_incognito(true);
+        }
         // Safari-compatible user agent on macOS: the WKWebView default lacks the
         // Safari tokens and sites such as Gmail reject it as unsupported.
         if let Some(user_agent) = user_agent::user_agent() {
@@ -693,20 +844,36 @@ impl App {
         url: &str,
         activate: bool,
     ) -> Result<TabId, Box<dyn std::error::Error>> {
+        self.create_tab_with(url, activate, false)
+    }
+
+    fn create_tab_with(
+        &mut self,
+        url: &str,
+        activate: bool,
+        private: bool,
+    ) -> Result<TabId, Box<dyn std::error::Error>> {
         let id = self.next_tab_id;
-        let webview = self.build_webview(Some(url), activate, id)?;
+        let webview = self.build_webview(Some(url), activate, id, private)?;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
             id,
-            webview,
+            webview: Some(webview),
             url: url.to_string(),
             title: String::new(),
             loading: true,
             can_back: false,
             can_forward: false,
+            load_failed: false,
             pending_url: None,
+            private,
+            zoom: 1.0,
+            last_active: Instant::now(),
         });
-        self.log(format_args!("tab {id} created url={url}"));
+        self.log(format_args!(
+            "tab {id} created url={url}{}",
+            if private { " private" } else { "" }
+        ));
 
         if activate {
             self.activate(id);
@@ -715,43 +882,101 @@ impl App {
         Ok(id)
     }
 
-    /// Create a hidden, empty tab that loads `url` only the first time it is
-    /// shown: restored tabs cost no page load and no network until picked.
-    fn create_lazy_tab(&mut self, url: &str) -> Result<TabId, Box<dyn std::error::Error>> {
+    /// Restore a tab from the last session without a webview: it costs
+    /// nothing until the user picks it, and loads its URL only then.
+    fn create_lazy_tab(&mut self, url: &str) -> TabId {
         let id = self.next_tab_id;
-        let webview = self.build_webview(None, false, id)?;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
             id,
-            webview,
+            webview: None,
             url: url.to_string(),
             title: String::new(),
             loading: false,
             can_back: false,
             can_forward: false,
+            load_failed: false,
             pending_url: Some(url.to_string()),
+            private: false,
+            zoom: 1.0,
+            last_active: Instant::now(),
         });
         self.log(format_args!("tab {id} restored lazily url={url}"));
         self.save_session();
-        Ok(id)
+        id
+    }
+
+    /// Create the webview for a tab that does not have one (restored or
+    /// discarded). Returns `true` when the tab now has a webview.
+    fn ensure_webview(&mut self, index: usize) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        if tab.webview.is_some() {
+            return true;
+        }
+        let (id, private, zoom) = (tab.id, tab.private, tab.zoom);
+        match self.build_webview(None, false, id, private) {
+            Ok(webview) => {
+                if let Some(bounds) = self.content_bounds() {
+                    let _ = webview.set_bounds(bounds);
+                }
+                if (zoom - 1.0).abs() > f64::EPSILON {
+                    let _ = webview.zoom(zoom);
+                }
+                let tab = &mut self.tabs[index];
+                tab.webview = Some(webview);
+                tab.can_back = false;
+                tab.can_forward = false;
+                self.log(format_args!("tab {id} webview ready"));
+                true
+            }
+            Err(err) => {
+                eprintln!("rondone: cannot create the tab webview: {err}");
+                false
+            }
+        }
     }
 
     fn activate(&mut self, id: TabId) {
         let Some(index) = self.tab_index(id) else {
             return;
         };
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let _ = tab.webview.set_visible(i == index);
+        let now = Instant::now();
+        if let Some(previous) = self.active {
+            if previous != id {
+                if let Some(prev_index) = self.tab_index(previous) {
+                    self.tabs[prev_index].last_active = now;
+                }
+            }
         }
+        if !self.ensure_webview(index) {
+            return;
+        }
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if let Some(webview) = &tab.webview {
+                let _ = webview.set_visible(i == index);
+            }
+        }
+        self.tabs[index].last_active = now;
         self.active = Some(id);
         self.discard_overlay();
-        let pending = self.tabs[index].pending_url.take();
+        if self.find_open {
+            self.close_find();
+        }
+        // The pending URL stays set until the load is requested so any
+        // "about:blank" event from the freshly built webview is ignored.
+        let pending = self.tabs[index].pending_url.clone();
         if let Some(url) = pending {
             self.tabs[index].url = url.clone();
             self.tabs[index].loading = true;
-            if let Err(err) = self.tabs[index].webview.load_url(&url) {
-                eprintln!("rondone: cannot load {url}: {err}");
+            self.tabs[index].load_failed = false;
+            if let Some(webview) = &self.tabs[index].webview {
+                if let Err(err) = webview.load_url(&url) {
+                    eprintln!("rondone: cannot load {url}: {err}");
+                }
             }
+            self.tabs[index].pending_url = None;
             self.arm_loading_deadline();
         }
         self.focus_content();
@@ -768,9 +993,12 @@ impl App {
             .pending_url
             .clone()
             .unwrap_or_else(|| self.tabs[index].url.clone());
+        let private = self.tabs[index].private;
         // Dropping the webview removes it from the window.
         self.tabs.remove(index);
-        remember_closed_tab(&mut self.closed_tabs, &url);
+        if !private {
+            remember_closed_tab(&mut self.closed_tabs, &url);
+        }
         self.log(format_args!("tab {id} closed"));
         self.save_session();
         if self.tabs.is_empty() {
@@ -788,9 +1016,10 @@ impl App {
 
     fn new_tab(&mut self, url: Option<String>) {
         let url = url.unwrap_or_else(|| "about:blank".to_string());
-        match self.create_tab(&url, true) {
+        let blank = url == "about:blank";
+        match self.create_tab_with(&url, true, false) {
             Ok(_) => {
-                if url == "about:blank" {
+                if blank {
                     self.focus_address();
                 }
             }
@@ -798,13 +1027,25 @@ impl App {
         }
     }
 
+    fn new_private_tab(&mut self) {
+        match self.create_tab_with("about:blank", true, true) {
+            Ok(_) => self.focus_address(),
+            Err(err) => eprintln!("rondone: cannot create private tab: {err}"),
+        }
+    }
+
     fn load_in_active(&mut self, url: &str) {
         if let Some(index) = self.active_index() {
-            if let Err(err) = self.tabs[index].webview.load_url(url) {
-                eprintln!("rondone: cannot load {url}: {err}");
+            self.ensure_webview(index);
+            if let Some(webview) = &self.tabs[index].webview {
+                if let Err(err) = webview.load_url(url) {
+                    eprintln!("rondone: cannot load {url}: {err}");
+                }
             }
-            self.tabs[index].url = url.to_string();
-            self.tabs[index].loading = true;
+            let tab = &mut self.tabs[index];
+            tab.url = url.to_string();
+            tab.loading = true;
+            tab.load_failed = false;
         }
         self.focus_content();
         self.arm_loading_deadline();
@@ -826,7 +1067,9 @@ impl App {
 
     fn focus_content(&self) {
         if let Some(index) = self.active_index() {
-            let _ = self.tabs[index].webview.focus();
+            if let Some(webview) = &self.tabs[index].webview {
+                let _ = webview.focus();
+            }
         }
         // Leaving the address bar focused in the chrome document would make it
         // keep showing a stale (full) URL after a tab switch.
@@ -854,6 +1097,7 @@ impl App {
                 title: tab.label(),
                 url: tab.url.clone(),
                 loading: tab.loading,
+                private: tab.private,
             })
             .collect();
         let active = self.active_tab();
@@ -874,6 +1118,13 @@ impl App {
                     username: pending.username.clone(),
                 }
             }),
+            zoom: active
+                .map(|tab| (tab.zoom * 100.0).round() as u32)
+                .unwrap_or(100),
+            find_open: self.find_open,
+            find_query: self.find_query.clone(),
+            find_status: self.find_status.clone(),
+            load_failed: active.map(|tab| tab.load_failed).unwrap_or(false),
         }
     }
 
@@ -895,14 +1146,18 @@ impl App {
     }
 
     fn refresh_navigation_state(&mut self, index: usize) {
-        let Some(tab) = self.tabs.get(index) else {
-            return;
-        };
-        let can_back = tab.webview.can_go_back().unwrap_or(false);
-        let can_forward = tab.webview.can_go_forward().unwrap_or(false);
-        let tab = &mut self.tabs[index];
-        tab.can_back = can_back;
-        tab.can_forward = can_forward;
+        let (can_back, can_forward) =
+            match self.tabs.get(index).and_then(|tab| tab.webview.as_ref()) {
+                Some(webview) => (
+                    webview.can_go_back().unwrap_or(false),
+                    webview.can_go_forward().unwrap_or(false),
+                ),
+                None => (false, false),
+            };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.can_back = can_back;
+            tab.can_forward = can_forward;
+        }
     }
 
     fn record_history(&mut self, url: &str, title: &str) {
@@ -928,10 +1183,12 @@ impl App {
             .window
             .clone()
             .ok_or("cannot open a panel before the window")?;
-        let (_, content_bounds) = layout_bounds(window.inner_size(), window.scale_factor());
+        let (_, content_bounds) =
+            layout_bounds_for(window.inner_size(), window.scale_factor(), self.find_open);
         let html = match kind {
             OverlayKind::Settings => SETTINGS_HTML,
             OverlayKind::Bookmarks => BOOKMARKS_HTML,
+            OverlayKind::History => HISTORY_HTML,
             OverlayKind::Downloads => DOWNLOADS_HTML,
             OverlayKind::Credentials => CREDENTIALS_HTML,
         };
@@ -1001,6 +1258,29 @@ impl App {
                     let _ = overlay.evaluate_script(&script);
                 }
             }
+            Some(OverlayKind::History) => {
+                // Newest first, bounded so a large history never bloats the
+                // script sent to the panel.
+                let items: Vec<serde_json::Value> = self
+                    .history
+                    .entries()
+                    .iter()
+                    .rev()
+                    .take(HISTORY_PANEL_LIMIT)
+                    .map(|entry| {
+                        serde_json::json!({
+                            "url": entry.url,
+                            "title": entry.title,
+                            "visited_at": entry.visited_at,
+                        })
+                    })
+                    .collect();
+                if let Ok(json) = serde_json::to_string(&items) {
+                    let script =
+                        format!("window.__rondoneHistory && window.__rondoneHistory.load({json})");
+                    let _ = overlay.evaluate_script(&script);
+                }
+            }
             Some(OverlayKind::Downloads) => {
                 if let Ok(json) = serde_json::to_string(&self.downloads) {
                     let script = format!(
@@ -1056,11 +1336,210 @@ impl App {
     /// Ask the active page to stop loading and clear the loading state.
     fn stop_active(&mut self) {
         if let Some(index) = self.active_index() {
-            let _ = self.tabs[index].webview.evaluate_script("window.stop()");
+            if let Some(webview) = &self.tabs[index].webview {
+                let _ = webview.evaluate_script("window.stop()");
+            }
             self.tabs[index].loading = false;
         }
         self.loading_deadline = None;
         self.push_state();
+    }
+
+    fn reload_active(&mut self) {
+        if let Some(index) = self.active_index() {
+            self.ensure_webview(index);
+            if let Some(webview) = &self.tabs[index].webview {
+                let _ = webview.reload();
+            }
+            let tab = &mut self.tabs[index];
+            tab.loading = true;
+            tab.load_failed = false;
+        }
+        self.arm_loading_deadline();
+        self.focus_content();
+        self.push_state();
+    }
+
+    fn dismiss_load_failed(&mut self) {
+        if let Some(index) = self.active_index() {
+            if self.tabs[index].load_failed {
+                self.tabs[index].load_failed = false;
+                self.push_state();
+            }
+        }
+    }
+
+    /// Change the zoom of the active page (`direction`: +1 in, -1 out, 0 reset).
+    fn zoom_by(&mut self, direction: i32) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let zoom = zoom_step(self.tabs[index].zoom, direction);
+        self.tabs[index].zoom = zoom;
+        if let Some(webview) = &self.tabs[index].webview {
+            let _ = webview.zoom(zoom);
+        }
+        self.log(format_args!("zoom={:.0}%", zoom * 100.0));
+        self.push_state();
+    }
+
+    fn print_active(&mut self) {
+        if let Some(webview) = self.active_webview() {
+            if let Err(err) = webview.print() {
+                eprintln!("rondone: cannot print: {err}");
+            }
+        }
+        self.focus_content();
+    }
+
+    fn active_webview(&self) -> Option<&WebView> {
+        let index = self.active_index()?;
+        self.tabs[index].webview.as_ref()
+    }
+
+    fn focus_chrome_find(&self) {
+        if let Some(chrome) = &self.chrome {
+            let _ = chrome.focus();
+            let _ = chrome.evaluate_script("window.__rondone && window.__rondone.focusFind()");
+        }
+    }
+
+    fn open_find(&mut self) {
+        if self.find_open {
+            self.focus_chrome_find();
+            return;
+        }
+        self.find_open = true;
+        self.find_query.clear();
+        self.find_status.clear();
+        self.relayout_current();
+        self.push_state();
+        self.focus_chrome_find();
+        self.log(format_args!("find bar opened"));
+    }
+
+    /// Close the find bar. The caller decides where focus goes next; the
+    /// chrome layout is restored to its normal height.
+    fn close_find(&mut self) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_status.clear();
+        self.relayout_current();
+        self.push_state();
+        self.log(format_args!("find bar closed"));
+    }
+
+    fn set_find_query(&mut self, query: &str) {
+        self.find_query = query.to_string();
+        if self.find_query.is_empty() {
+            self.find_status.clear();
+            self.find_seq += 1;
+            self.push_state();
+            return;
+        }
+        self.run_find(false);
+    }
+
+    fn run_find(&mut self, backwards: bool) {
+        if !self.find_open || self.find_query.is_empty() {
+            return;
+        }
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let Some(webview) = self.tabs[index].webview.as_ref() else {
+            return;
+        };
+        let Ok(query_json) = serde_json::to_string(&self.find_query) else {
+            return;
+        };
+        self.find_seq += 1;
+        let seq = self.find_seq;
+        let script = format!(
+            "(function(){{try{{return window.__rondoneFind ? window.__rondoneFind({query_json}, {backwards}) : null;}}catch(_){{return null;}}}})()"
+        );
+        let proxy = self.proxy.clone();
+        let _ = webview.evaluate_script_with_callback(&script, move |value| {
+            let _ = proxy.send_event(UserEvent::FindResult { seq, value });
+        });
+    }
+
+    fn apply_find_result(&mut self, seq: u64, raw: &str) {
+        if seq != self.find_seq || !self.find_open || self.find_query.is_empty() {
+            return;
+        }
+        self.find_status = find_status_from_result(raw);
+        self.push_state();
+    }
+
+    fn reply_suggestions(&self, query: &str) {
+        let Some(chrome) = &self.chrome else {
+            return;
+        };
+        if !self.chrome_ready {
+            return;
+        }
+        let empty = History::default();
+        let private = self.active_tab().map(|tab| tab.private).unwrap_or(false);
+        let history = if private { &empty } else { &self.history };
+        let list = suggest(
+            query,
+            history,
+            &self.bookmarks,
+            rondone_core::suggest::MAX_SUGGESTIONS,
+        );
+        let (Ok(query_json), Ok(list_json)) =
+            (serde_json::to_string(query), serde_json::to_string(&list))
+        else {
+            return;
+        };
+        let script =
+            format!("window.__rondone && window.__rondone.suggestions({query_json}, {list_json})");
+        let _ = chrome.evaluate_script(&script);
+    }
+
+    fn remove_history_entry(&mut self, url: &str) {
+        let url = url.trim();
+        if self.history.remove(url) {
+            if let Err(err) = self.history.save(&self.history_path) {
+                eprintln!("rondone: cannot save history: {err}");
+            }
+            self.log(format_args!("history entry removed url={url}"));
+            self.push_overlay_data();
+        }
+    }
+
+    fn clear_history(&mut self) {
+        if !self.history.is_empty() {
+            self.history.clear();
+            if let Err(err) = self.history.save(&self.history_path) {
+                eprintln!("rondone: cannot save history: {err}");
+            }
+            self.log(format_args!("history cleared"));
+        }
+        self.push_overlay_data();
+    }
+
+    fn clear_site_data(&mut self) {
+        // Ask every live view: the chrome and the default tabs share the
+        // persistent data store, private tabs hold an ephemeral one.
+        let mut cleared = false;
+        for tab in &self.tabs {
+            if let Some(webview) = &tab.webview {
+                cleared |= webview.clear_all_browsing_data().is_ok();
+            }
+        }
+        if let Some(chrome) = &self.chrome {
+            cleared |= chrome.clear_all_browsing_data().is_ok();
+        }
+        if cleared {
+            self.log(format_args!("cookies and site data cleared"));
+        } else {
+            eprintln!("rondone: cannot clear cookies and site data");
+        }
     }
 
     fn reopen_closed_tab(&mut self) {
@@ -1071,7 +1550,7 @@ impl App {
         self.new_tab(Some(url));
     }
 
-    fn open_downloads_folder(&self) {
+    fn open_path(&self, path: &Path) {
         let program = if cfg!(target_os = "macos") {
             "open"
         } else if cfg!(windows) {
@@ -1079,11 +1558,31 @@ impl App {
         } else {
             "xdg-open"
         };
-        if let Err(err) = std::process::Command::new(program)
-            .arg(&self.downloads_dir)
-            .spawn()
-        {
-            eprintln!("rondone: cannot open the downloads folder: {err}");
+        if let Err(err) = std::process::Command::new(program).arg(path).spawn() {
+            eprintln!("rondone: cannot open {}: {err}", path.display());
+        }
+    }
+
+    fn open_downloads_folder(&self) {
+        self.open_path(&self.downloads_dir);
+    }
+
+    /// Open a completed download. Only paths that belong to a finished record
+    /// are accepted, never an arbitrary path sent by a panel.
+    fn open_download(&self, path: &str) {
+        let target = self
+            .downloads
+            .iter()
+            .rev()
+            .find(|record| {
+                record.status == DownloadStatus::Done && record.path.as_deref() == Some(path)
+            })
+            .and_then(|record| record.path.as_deref())
+            .map(PathBuf::from);
+        if let Some(target) = target {
+            if target.exists() {
+                self.open_path(&target);
+            }
         }
     }
 
@@ -1097,6 +1596,7 @@ impl App {
             name,
             url,
             status: DownloadStatus::Pending,
+            path: Some(path.to_string_lossy().into_owned()),
         });
         if self.downloads.len() > MAX_DOWNLOAD_RECORDS {
             let excess = self.downloads.len() - MAX_DOWNLOAD_RECORDS;
@@ -1123,6 +1623,7 @@ impl App {
                     name: file_name_from_url(url),
                     url: url.to_string(),
                     status,
+                    path: None,
                 });
             }
         }
@@ -1207,6 +1708,7 @@ impl App {
         let urls: Vec<String> = self
             .tabs
             .iter()
+            .filter(|tab| !tab.private)
             .map(|tab| tab.pending_url.clone().unwrap_or_else(|| tab.url.clone()))
             .collect();
         let mut session = Session::from_tabs(urls.iter().map(String::as_str));
@@ -1256,8 +1758,11 @@ impl App {
         };
         let payload = serde_json::json!({ "username": username, "password": password }).to_string();
         if let Some(index) = self.tab_index(tab) {
-            let script = format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
-            let _ = self.tabs[index].webview.evaluate_script(&script);
+            if let Some(webview) = &self.tabs[index].webview {
+                let script =
+                    format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
+                let _ = webview.evaluate_script(&script);
+            }
         }
         if let Some(vault) = &mut self.vault {
             if vault.touch(origin, &username) {
@@ -1341,10 +1846,13 @@ impl App {
         }
         self.close_overlay();
         if let Some(index) = self.active_index() {
-            let payload =
-                serde_json::json!({ "username": username, "password": password }).to_string();
-            let script = format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
-            let _ = self.tabs[index].webview.evaluate_script(&script);
+            if let Some(webview) = &self.tabs[index].webview {
+                let payload =
+                    serde_json::json!({ "username": username, "password": password }).to_string();
+                let script =
+                    format!("window.__rondoneVault && window.__rondoneVault.fill({payload})");
+                let _ = webview.evaluate_script(&script);
+            }
         }
         self.log(format_args!("credential chosen for {origin}: {username}"));
         self.push_state();
@@ -1419,26 +1927,21 @@ impl App {
                 }
             }
             "back" => {
-                if let Some(index) = self.active_index() {
-                    let _ = self.tabs[index].webview.go_back();
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.go_back();
                 }
                 self.focus_content();
             }
             "forward" => {
-                if let Some(index) = self.active_index() {
-                    let _ = self.tabs[index].webview.go_forward();
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.go_forward();
                 }
                 self.focus_content();
             }
-            "reload" => {
-                if let Some(index) = self.active_index() {
-                    let _ = self.tabs[index].webview.reload();
-                }
-                self.arm_loading_deadline();
-                self.focus_content();
-            }
+            "reload" => self.reload_active(),
             "home" => self.go_home(),
             "new_tab" => self.new_tab(None),
+            "new_private_tab" => self.new_private_tab(),
             "close_tab" => {
                 let id = message
                     .value
@@ -1457,6 +1960,7 @@ impl App {
             "focus_address" => self.focus_address(),
             "open_settings" => self.open_overlay(OverlayKind::Settings),
             "open_bookmarks" => self.open_overlay(OverlayKind::Bookmarks),
+            "open_history" => self.open_overlay(OverlayKind::History),
             "open_downloads" => self.open_overlay(OverlayKind::Downloads),
             "open_credentials" => self.open_overlay(OverlayKind::Credentials),
             "toggle_bookmark" => self.toggle_bookmark(),
@@ -1465,6 +1969,30 @@ impl App {
             "reopen_tab" => self.reopen_closed_tab(),
             "credential_save" => self.save_pending_credential(),
             "credential_dismiss" => self.dismiss_pending_credential(),
+            "zoom_in" => self.zoom_by(1),
+            "zoom_out" => self.zoom_by(-1),
+            "zoom_reset" => self.zoom_by(0),
+            "print" => self.print_active(),
+            "suggest" => self.reply_suggestions(&message.value),
+            "find_open" => self.open_find(),
+            "find_close" => {
+                self.close_find();
+                self.focus_content();
+            }
+            "find_query" => self.set_find_query(&message.value),
+            "find_next" => {
+                if !message.value.is_empty() {
+                    self.find_query = message.value.clone();
+                }
+                self.run_find(false);
+            }
+            "find_prev" => {
+                if !message.value.is_empty() {
+                    self.find_query = message.value.clone();
+                }
+                self.run_find(true);
+            }
+            "load_failed_dismiss" => self.dismiss_load_failed(),
             _ => {}
         }
     }
@@ -1484,24 +2012,33 @@ impl App {
             return;
         }
 
+        // Private tabs never read from or write to the credential vault.
+        let private_tab = self
+            .tab_index(tab)
+            .map(|index| self.tabs[index].private)
+            .unwrap_or(false);
+        if private_tab
+            && matches!(
+                message.action.as_str(),
+                "credentials_lookup" | "credentials_capture"
+            )
+        {
+            self.log(format_args!("ignored credential ipc from private tab"));
+            return;
+        }
+
         match message.action.as_str() {
             "focus_address" => self.focus_address(),
-            "reload" => {
-                if let Some(index) = self.active_index() {
-                    let _ = self.tabs[index].webview.reload();
-                }
-                self.arm_loading_deadline();
-                self.focus_content();
-            }
+            "reload" => self.reload_active(),
             "back" => {
-                if let Some(index) = self.active_index() {
-                    let _ = self.tabs[index].webview.go_back();
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.go_back();
                 }
                 self.focus_content();
             }
             "forward" => {
-                if let Some(index) = self.active_index() {
-                    let _ = self.tabs[index].webview.go_forward();
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.go_forward();
                 }
                 self.focus_content();
             }
@@ -1516,14 +2053,29 @@ impl App {
                 } else {
                     resolve_input(&message.value, self.settings.search_engine)
                 };
-                self.new_tab(url);
+                // A link opened from a private tab stays private.
+                if private_tab {
+                    let url = url.unwrap_or_else(|| "about:blank".to_string());
+                    if let Err(err) = self.create_tab_with(&url, true, true) {
+                        eprintln!("rondone: cannot open private tab: {err}");
+                    }
+                } else {
+                    self.new_tab(url);
+                }
             }
+            "new_private_tab" => self.new_private_tab(),
             "toggle_fullscreen" => self.toggle_fullscreen(),
             "toggle_bookmark" => self.toggle_bookmark(),
             "stop" => self.stop_active(),
             "reopen_tab" => self.reopen_closed_tab(),
             "credentials_lookup" => self.handle_credential_lookup(tab, &message.value),
             "credentials_capture" => self.handle_credential_capture(&message.value),
+            "zoom_in" => self.zoom_by(1),
+            "zoom_out" => self.zoom_by(-1),
+            "zoom_reset" => self.zoom_by(0),
+            "print" => self.print_active(),
+            "find_open" => self.open_find(),
+            "open_history" => self.open_overlay(OverlayKind::History),
             _ => {}
         }
     }
@@ -1540,35 +2092,105 @@ impl App {
                 self.save_settings(&message.value);
                 self.close_overlay();
             }
-            "settings_close" | "bookmarks_close" | "downloads_close" | "credentials_close" => {
-                self.close_overlay()
-            }
+            "settings_close" | "bookmarks_close" | "history_close" | "downloads_close"
+            | "credentials_close" => self.close_overlay(),
             "downloads_open_folder" => self.open_downloads_folder(),
+            "download_open" => self.open_download(&message.value),
+            "clear_history" => self.clear_history(),
+            "clear_site_data" => self.clear_site_data(),
             "credential_use" => self.use_saved_credential(&message.value),
             "credential_remove" => self.remove_saved_credential(&message.value),
-            "bookmark_open" => {
+            "bookmark_open" | "history_visit" => {
                 self.close_overlay();
                 if let Some(url) = resolve_input(&message.value, self.settings.search_engine) {
                     self.load_in_active(&url);
                 }
             }
             "bookmark_remove" => self.remove_bookmark(&message.value),
+            "history_remove" => self.remove_history_entry(&message.value),
+            "history_clear" => self.clear_history(),
             _ => {}
         }
     }
 
     fn relayout(&mut self, size: PhysicalSize<u32>) {
         let Some(window) = &self.window else { return };
-        let (chrome_bounds, content_bounds) = layout_bounds(size, window.scale_factor());
+        let (chrome_bounds, content_bounds) =
+            layout_bounds_for(size, window.scale_factor(), self.find_open);
         if let Some(chrome) = &self.chrome {
             let _ = chrome.set_bounds(chrome_bounds);
         }
         for tab in &self.tabs {
-            let _ = tab.webview.set_bounds(content_bounds);
+            if let Some(webview) = &tab.webview {
+                let _ = webview.set_bounds(content_bounds);
+            }
         }
         if let Some(overlay) = &self.overlay {
             let _ = overlay.set_bounds(content_bounds);
         }
+    }
+
+    fn relayout_current(&mut self) {
+        let Some(size) = self.window.as_ref().map(|window| window.inner_size()) else {
+            return;
+        };
+        self.relayout(size);
+    }
+
+    /// Background tabs whose webview has been idle long enough to be
+    /// discarded. Active, loading, already-discarded and non-web tabs are
+    /// never candidates.
+    fn memory_saver_candidates(&self) -> impl Iterator<Item = (usize, Instant)> + '_ {
+        let active = self.active;
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, tab)| {
+                let eligible = is_memory_saver_candidate(
+                    Some(tab.id) == active,
+                    tab.webview.is_some(),
+                    tab.pending_url.is_some(),
+                    tab.loading,
+                    &tab.url,
+                );
+                eligible.then_some((index, tab.last_active))
+            })
+    }
+
+    fn memory_saver_deadline(&self) -> Option<Instant> {
+        if !self.settings.memory_saver {
+            return None;
+        }
+        self.memory_saver_candidates()
+            .map(|(_, last_active)| last_active + MEMORY_SAVER_IDLE)
+            .min()
+    }
+
+    fn run_memory_saver(&mut self, now: Instant) {
+        if !self.settings.memory_saver {
+            return;
+        }
+        let candidates: Vec<(usize, Instant)> = self.memory_saver_candidates().collect();
+        let mut discarded: Vec<(TabId, String)> = Vec::new();
+        for (index, last_active) in candidates {
+            if now.saturating_duration_since(last_active) < MEMORY_SAVER_IDLE {
+                continue;
+            }
+            let tab = &mut self.tabs[index];
+            tab.webview = None;
+            tab.pending_url = Some(tab.url.clone());
+            tab.can_back = false;
+            tab.can_forward = false;
+            tab.loading = false;
+            discarded.push((tab.id, tab.url.clone()));
+        }
+        if discarded.is_empty() {
+            return;
+        }
+        for (id, url) in discarded {
+            self.log(format_args!("memory saver discarded tab {id} url={url}"));
+        }
+        self.push_state();
     }
 
     fn schedule_smoke_tick(&self, delay: Duration) {
@@ -1601,9 +2223,14 @@ impl App {
                 .send_event(UserEvent::SmokeContentProbe(String::new()));
             return;
         };
+        let Some(webview) = self.tabs[index].webview.as_ref() else {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::SmokeContentProbe(String::new()));
+            return;
+        };
         let proxy = self.proxy.clone();
-        let sent = self.tabs[index]
-            .webview
+        let sent = webview
             .evaluate_script_with_callback(smoke::CONTENT_PROBE_JS, move |value| {
                 let _ = proxy.send_event(UserEvent::SmokeContentProbe(value));
             })
@@ -1703,14 +2330,27 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            let now = Instant::now();
             if let Some(deadline) = self.loading_deadline {
-                if Instant::now() >= deadline {
+                if now >= deadline {
                     self.loading_deadline = None;
+                    let mut failed = false;
                     for tab in &mut self.tabs {
-                        tab.loading = false;
+                        if tab.loading {
+                            tab.loading = false;
+                            tab.load_failed = true;
+                            failed = true;
+                        }
                     }
-                    self.push_state();
-                    self.log(format_args!("load did not commit within timeout"));
+                    if failed {
+                        self.push_state();
+                        self.log(format_args!("load did not commit within timeout"));
+                    }
+                }
+            }
+            if let Some(deadline) = self.memory_saver_deadline() {
+                if now >= deadline {
+                    self.run_memory_saver(now);
                 }
             }
         }
@@ -1721,7 +2361,18 @@ impl ApplicationHandler<UserEvent> for App {
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
-        match self.loading_deadline {
+        let now = Instant::now();
+        if let Some(deadline) = self.memory_saver_deadline() {
+            if deadline <= now {
+                self.run_memory_saver(now);
+            }
+        }
+        let memory_deadline = self.memory_saver_deadline();
+        let deadline = match (self.loading_deadline, memory_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match deadline {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -1750,8 +2401,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.apply_window_title();
                 }
                 self.push_state();
-                let url = self.tabs[index].url.clone();
-                self.record_history(&url, &title);
+                if !self.tabs[index].private {
+                    let url = self.tabs[index].url.clone();
+                    self.record_history(&url, &title);
+                }
             }
             UserEvent::LoadStarted { tab, url } => {
                 self.log(format_args!("load started tab={tab} url={url}"));
@@ -1763,11 +2416,15 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.tabs[index].loading = true;
+                self.tabs[index].load_failed = false;
                 self.tabs[index].url = url;
                 self.tabs[index].title.clear();
                 self.refresh_navigation_state(index);
                 if self.active == Some(tab) {
                     self.apply_window_title();
+                    if self.find_open {
+                        self.find_status.clear();
+                    }
                 }
                 self.push_state();
                 self.save_session();
@@ -1780,10 +2437,16 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     self.tabs[index].loading = false;
+                    self.tabs[index].load_failed = false;
                     self.refresh_navigation_state(index);
                     self.push_state();
-                    let title = self.tabs[index].title.clone();
-                    self.record_history(&url, &title);
+                    if !self.tabs[index].private {
+                        let title = self.tabs[index].title.clone();
+                        self.record_history(&url, &title);
+                    }
+                    if self.find_open && self.active == Some(tab) && !self.find_query.is_empty() {
+                        self.run_find(false);
+                    }
                 }
                 let first_load = self
                     .smoke
@@ -1821,6 +2484,26 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::DownloadFinished { url, ok, .. } => {
                 self.record_download_finished(&url, ok);
             }
+            UserEvent::ExternalUrl(url) => match navigation::open_external(&url) {
+                Ok(()) => self.log(format_args!("external url handed to the OS: {url}")),
+                Err(err) => eprintln!("rondone: cannot open external url: {err}"),
+            },
+            UserEvent::NewWindowRequested { tab, url } => {
+                if navigation::should_open_in_tab(&url) {
+                    let private = self
+                        .tab_index(tab)
+                        .map(|index| self.tabs[index].private)
+                        .unwrap_or(false);
+                    if private {
+                        if let Err(err) = self.create_tab_with(&url, true, true) {
+                            eprintln!("rondone: cannot open private tab: {err}");
+                        }
+                    } else {
+                        self.new_tab(Some(url));
+                    }
+                }
+            }
+            UserEvent::FindResult { seq, value } => self.apply_find_result(seq, &value),
             UserEvent::SmokeTimeout => {
                 let outcome = self.smoke.as_mut().and_then(|smoke| smoke.on_timeout());
                 if let Some(result) = outcome {
@@ -1869,6 +2552,103 @@ mod tests {
     }
 
     #[test]
+    fn find_bar_shrinks_the_page_area() {
+        let (chrome, content) = layout_bounds_for(PhysicalSize::new(1200, 800), 1.0, true);
+        assert_eq!(logical(&chrome), (0.0, 0.0, 1200.0, 104.0));
+        assert_eq!(logical(&content), (0.0, 104.0, 1200.0, 696.0));
+    }
+
+    #[test]
+    fn zoom_step_zooms_clamps_and_resets() {
+        assert_eq!(zoom_step(1.0, 1), 1.1);
+        assert_eq!(zoom_step(1.1, 1), 1.21);
+        assert_eq!(zoom_step(1.0, -1), 0.91);
+        assert_eq!(zoom_step(1.0, 0), 1.0);
+        assert_eq!(zoom_step(2.9, 1), MAX_ZOOM);
+        assert_eq!(zoom_step(0.55, -1), MIN_ZOOM);
+        assert_eq!(zoom_step(2.9, 0), 1.0);
+    }
+
+    #[test]
+    fn find_status_maps_probe_results() {
+        assert_eq!(
+            find_status_from_result(r#"{"found":true,"count":3}"#),
+            "3 matches"
+        );
+        assert_eq!(
+            find_status_from_result(r#"{"found":true,"count":1}"#),
+            "1 match"
+        );
+        assert_eq!(
+            find_status_from_result(r#"{"found":true,"count":0}"#),
+            "Match found"
+        );
+        assert_eq!(
+            find_status_from_result(r#"{"found":false,"count":0}"#),
+            "No matches"
+        );
+        assert_eq!(
+            find_status_from_result(r#""{\"found\":true,\"count\":2}""#),
+            "2 matches"
+        );
+        assert_eq!(find_status_from_result("null"), "");
+        assert_eq!(find_status_from_result("garbage"), "");
+    }
+
+    #[test]
+    fn memory_saver_candidate_rules() {
+        assert!(is_memory_saver_candidate(
+            false,
+            true,
+            false,
+            false,
+            "https://a.example"
+        ));
+        assert!(!is_memory_saver_candidate(
+            true,
+            true,
+            false,
+            false,
+            "https://a.example"
+        ));
+        assert!(!is_memory_saver_candidate(
+            false,
+            false,
+            false,
+            false,
+            "https://a.example"
+        ));
+        assert!(!is_memory_saver_candidate(
+            false,
+            true,
+            true,
+            false,
+            "https://a.example"
+        ));
+        assert!(!is_memory_saver_candidate(
+            false,
+            true,
+            false,
+            true,
+            "https://a.example"
+        ));
+        assert!(!is_memory_saver_candidate(
+            false,
+            true,
+            false,
+            false,
+            "about:blank"
+        ));
+        assert!(is_memory_saver_candidate(
+            false,
+            true,
+            false,
+            false,
+            "file:///tmp/x.html"
+        ));
+    }
+
+    #[test]
     fn session_tokens_are_fresh() {
         let first = session_token();
         let second = session_token();
@@ -1883,10 +2663,19 @@ mod tests {
         let payload = SettingsPayload {
             home_url: "  example.com ".into(),
             search_engine: "brave".into(),
+            memory_saver: false,
         };
         let next = payload.apply(&current);
         assert_eq!(next.home_url, "example.com");
         assert_eq!(next.search_engine, SearchEngine::Brave);
+        assert!(!next.memory_saver);
+    }
+
+    #[test]
+    fn settings_payload_defaults_memory_saver_to_on() {
+        let payload: SettingsPayload =
+            serde_json::from_str(r#"{"home_url":"","search_engine":"duckduckgo"}"#).unwrap();
+        assert!(payload.memory_saver);
     }
 
     #[test]
@@ -1894,14 +2683,17 @@ mod tests {
         let current = Settings {
             home_url: "https://start.example".into(),
             search_engine: SearchEngine::Bing,
+            memory_saver: true,
         };
         let payload = SettingsPayload {
             home_url: "   ".into(),
             search_engine: "nope".into(),
+            memory_saver: true,
         };
         let next = payload.apply(&current);
         assert_eq!(next.home_url, DEFAULT_HOME);
         assert_eq!(next.search_engine, SearchEngine::Bing);
+        assert!(next.memory_saver);
     }
 
     #[test]
