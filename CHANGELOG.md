@@ -4,7 +4,7 @@ All notable changes to Rondone are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.1] - 2026-12-27
 
 ### Changed
 
@@ -84,6 +84,7 @@ the project uses [Semantic Versioning](https://semver.org/).
 - First public release: tabs with session restore, address bar with search
   engines, bookmarks, downloads, settings, fullscreen, history recording.
 
+[0.8.1]: https://github.com/andrewilly/rondone/releases/tag/v0.8.1
 [0.8.0]: https://github.com/andrewilly/rondone/releases/tag/v0.8.0
 [0.7.2]: https://github.com/andrewilly/rondone/releases/tag/v0.7.2
 [0.7.1]: https://github.com/andrewilly/rondone/releases/tag/v0.7.1
