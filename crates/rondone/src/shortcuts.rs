@@ -28,20 +28,46 @@ pub const CONTENT_INIT_JS: &str = r#"
     };
   } catch (_) {}
 
+  function webLink(target) {
+    var el = target;
+    while (el && el.tagName !== 'A') { el = el.parentElement; }
+    if (!el || !el.href) return null;
+    if (!/^(https?|file):/i.test(el.href)) return null;
+    return el;
+  }
+
   document.addEventListener('click', function (e) {
     var el = e.target;
     while (el && el.tagName !== 'A') { el = el.parentElement; }
-    if (!el) return;
-    if ((el.target === '_blank' || el.getAttribute('target') === '_blank') && el.href) {
+    if (!el || !el.href) return;
+    var blank = el.target === '_blank' || el.getAttribute('target') === '_blank';
+    // Cmd/Ctrl+click on a web link opens it in a new tab; other links keep
+    // their normal behaviour.
+    var newTabClick = e.button === 0 && (e.metaKey || e.ctrlKey) && /^(https?|file):/i.test(el.href);
+    if (blank || newTabClick) {
       e.preventDefault();
       send('new_tab', el.href);
     }
+  }, true);
+
+  // Middle click on a web link opens it in a new tab.
+  document.addEventListener('auxclick', function (e) {
+    if (e.button !== 1) return;
+    var el = webLink(e.target);
+    if (!el) return;
+    e.preventDefault();
+    send('new_tab', el.href);
   }, true);
 
   window.addEventListener('keydown', function (e) {
     var mod = e.metaKey || e.ctrlKey;
     var key = (e.key || '').toLowerCase();
     var action = null;
+    if (e.ctrlKey && key === 'tab') {
+      e.preventDefault();
+      send(e.shiftKey ? 'prev_tab' : 'next_tab');
+      return;
+    }
     if (key === 'f11' || (mod && e.altKey && key === 'f')) {
       action = 'toggle_fullscreen';
     } else if (mod && !e.altKey) {
@@ -63,8 +89,17 @@ pub const CONTENT_INIT_JS: &str = r#"
       if (key === 'arrowleft') { action = 'back'; }
       else if (key === 'arrowright') { action = 'forward'; }
     }
-    if (!action && key === 'escape' && document.readyState !== 'complete') {
-      action = 'stop';
+    if (!action && mod && !e.altKey && key >= '1' && key <= '9') {
+      e.preventDefault();
+      send('select_tab_index', key);
+      return;
+    }
+    if (!action && key === 'escape') {
+      if (document.readyState !== 'complete') {
+        action = 'stop';
+      } else if (window.__rondoneFindOpen === true) {
+        action = 'find_close';
+      }
     }
     if (!action) return;
     e.preventDefault();

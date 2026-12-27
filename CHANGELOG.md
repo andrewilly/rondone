@@ -4,6 +4,26 @@ All notable changes to Rondone are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.2] - 2026-12-27
+
+### Added
+
+- **macOS default browser delivery**: incoming links (`kAEGetURL` Apple Events)
+  and Finder *Open With* documents (`application:openURLs:`) are opened in the
+  active blank tab or in a new tab. Only `http`, `https` and `file` URLs are
+  accepted from the operating system.
+- **Tab shortcuts**: `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle tabs; `Cmd/Ctrl+1…8`
+  select a tab and `Cmd/Ctrl+9` the last one.
+- **Link clicks**: `Cmd/Ctrl+click` and middle-click on a web link open it in a
+  new tab; middle-click on a tab closes it.
+- **Panel search**: filter boxes in the History and Bookmarks panels.
+- `Esc` in a page closes the Find bar while it is open.
+
+### Changed
+
+- Find bar: pages are told when the bar is open so `Esc` is only consumed for
+  that purpose instead of every Escape press on the site.
+
 ## [0.8.1] - 2026-12-27
 
 ### Changed
@@ -84,6 +104,7 @@ the project uses [Semantic Versioning](https://semver.org/).
 - First public release: tabs with session restore, address bar with search
   engines, bookmarks, downloads, settings, fullscreen, history recording.
 
+[0.8.2]: https://github.com/andrewilly/rondone/releases/tag/v0.8.2
 [0.8.1]: https://github.com/andrewilly/rondone/releases/tag/v0.8.1
 [0.8.0]: https://github.com/andrewilly/rondone/releases/tag/v0.8.0
 [0.7.2]: https://github.com/andrewilly/rondone/releases/tag/v0.7.2

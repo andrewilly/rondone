@@ -45,6 +45,19 @@
   header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
   h1 { margin: 0; font-size: 18px; font-weight: 600; }
   .actions { display: flex; gap: 8px; }
+  #filter {
+    width: 100%;
+    height: 32px;
+    margin-bottom: 10px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    outline: none;
+  }
+  #filter:focus { border-color: var(--accent); }
   button {
     height: 30px;
     padding: 0 12px;
@@ -101,6 +114,8 @@
         <button id="close">Close</button>
       </div>
     </header>
+    <input id="filter" type="search" placeholder="Search history" aria-label="Search history"
+           autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="list" id="list"></div>
     <p class="empty" id="empty" hidden>No history yet. Pages you visit appear here.</p>
   </section>
@@ -113,18 +128,32 @@
   var empty = document.getElementById('empty');
   var clear = document.getElementById('clear');
   var close = document.getElementById('close');
-  var latest = [];
+  var filter = document.getElementById('filter');
+  var current = [];
 
   function send(message) {
     try { window.ipc.postMessage(JSON.stringify(message)); } catch (_) {}
   }
 
+  function matches(entry, query) {
+    if (!query) return true;
+    var text = ((entry.title || '') + ' ' + (entry.url || '')).toLowerCase();
+    return text.indexOf(query) !== -1;
+  }
+
   function render(items) {
-    latest = items || [];
+    current = Array.isArray(items) ? items : [];
+    renderFiltered();
+  }
+
+  function renderFiltered() {
+    var query = filter.value.trim().toLowerCase();
+    var items = current.filter(function (entry) { return matches(entry, query); });
     list.textContent = '';
-    empty.hidden = latest.length > 0;
-    clear.disabled = latest.length === 0;
-    latest.forEach(function (entry) {
+    empty.textContent = current.length ? 'No matches.' : 'No history yet. Pages you visit appear here.';
+    empty.hidden = items.length > 0;
+    clear.disabled = current.length === 0;
+    items.forEach(function (entry) {
       var row = document.createElement('div');
       row.className = 'item';
 
@@ -159,6 +188,7 @@
 
   window.__rondoneHistory = { load: render };
 
+  filter.addEventListener('input', renderFiltered);
   clear.addEventListener('click', function () { send({ action: 'history_clear' }); });
   close.addEventListener('click', function () { send({ action: 'history_close' }); });
   window.addEventListener('keydown', function (event) {

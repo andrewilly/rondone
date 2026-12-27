@@ -115,7 +115,7 @@ impl SettingsPayload {
 
 /// Actions a web page is allowed to trigger (keyboard shortcuts and
 /// `target="_blank"`). Anything else is ignored.
-const CONTENT_ACTIONS: [&str; 19] = [
+const CONTENT_ACTIONS: [&str; 23] = [
     "focus_address",
     "reload",
     "stop",
@@ -125,6 +125,9 @@ const CONTENT_ACTIONS: [&str; 19] = [
     "new_tab",
     "new_private_tab",
     "reopen_tab",
+    "next_tab",
+    "prev_tab",
+    "select_tab_index",
     "toggle_fullscreen",
     "toggle_bookmark",
     "credentials_lookup",
@@ -134,6 +137,7 @@ const CONTENT_ACTIONS: [&str; 19] = [
     "zoom_reset",
     "print",
     "find_open",
+    "find_close",
     "open_history",
 ];
 
@@ -225,19 +229,46 @@ struct ChromeView {
 pub enum UserEvent {
     ChromeIpc(String),
     OverlayIpc(String),
-    ContentIpc { tab: TabId, raw: String },
-    TitleChanged { tab: TabId, title: String },
-    LoadStarted { tab: TabId, url: String },
-    LoadFinished { tab: TabId, url: String },
+    ContentIpc {
+        tab: TabId,
+        raw: String,
+    },
+    TitleChanged {
+        tab: TabId,
+        title: String,
+    },
+    LoadStarted {
+        tab: TabId,
+        url: String,
+    },
+    LoadFinished {
+        tab: TabId,
+        url: String,
+    },
     SmokeTick,
     SmokeChromeProbe(String),
     SmokeContentProbe(String),
     SmokeTimeout,
-    DownloadStarted { url: String, path: PathBuf },
-    DownloadFinished { url: String, ok: bool },
+    DownloadStarted {
+        url: String,
+        path: PathBuf,
+    },
+    DownloadFinished {
+        url: String,
+        ok: bool,
+    },
     ExternalUrl(String),
-    NewWindowRequested { tab: TabId, url: String },
-    FindResult { seq: u64, value: String },
+    NewWindowRequested {
+        tab: TabId,
+        url: String,
+    },
+    FindResult {
+        seq: u64,
+        value: String,
+    },
+    /// A URL handed over by the operating system (macOS Apple Events).
+    #[cfg(target_os = "macos")]
+    OpenUrl(String),
 }
 
 struct Tab {
@@ -370,6 +401,14 @@ pub fn run(cli: &Cli) -> u8 {
     };
     let proxy = event_loop.create_proxy();
 
+    // macOS delivers links clicked in other apps (and Finder "Open With"
+    // documents) as Apple Events, never on the command line.
+    #[cfg(target_os = "macos")]
+    {
+        crate::apple_events::install(proxy.clone());
+        crate::apple_events::register();
+    }
+
     let smoke_run = smoke.then(|| Smoke::new(Instant::now(), cli.smoke_timeout));
 
     if smoke {
@@ -494,6 +533,25 @@ pub fn layout_bounds_for(
         size: LogicalSize::new(width, (height - chrome_height).max(1.0)).into(),
     };
     (chrome, content)
+}
+
+/// Index of the tab `step` positions after `current` (wrapping around).
+/// Returns `None` when there is only one tab.
+fn cycle_tab_index(current: usize, len: usize, step: i32) -> Option<usize> {
+    if len < 2 || current >= len {
+        return None;
+    }
+    Some((current as i32 + step).rem_euclid(len as i32) as usize)
+}
+
+/// Tab index for the number shortcuts: 1..=8 select that tab (when present),
+/// 9 selects the last tab.
+fn tab_index_for_number(number: usize, len: usize) -> Option<usize> {
+    if len == 0 || !(1..=9).contains(&number) {
+        return None;
+    }
+    let index = if number == 9 { len - 1 } else { number - 1 };
+    (index < len).then_some(index)
 }
 
 /// Zoom factor after one zoom action: `direction` > 0 zooms in, < 0 zooms out
@@ -733,6 +791,12 @@ impl App {
             self.create_tab(&initial_url, true)?;
         }
         self.arm_loading_deadline();
+
+        // URLs that arrived while the app was launching were queued.
+        #[cfg(target_os = "macos")]
+        for url in crate::apple_events::mark_running() {
+            self.open_url_from_os(url);
+        }
 
         self.log(format_args!("ui ready"));
         Ok(())
@@ -1050,6 +1114,53 @@ impl App {
         self.focus_content();
         self.arm_loading_deadline();
         self.push_state();
+    }
+
+    /// Open a URL handed over by the operating system: a link clicked while
+    /// Rondone is the default browser, or a document from Finder "Open With".
+    #[cfg(target_os = "macos")]
+    fn open_url_from_os(&mut self, url: String) {
+        let target = url.trim().to_string();
+        let lower = target.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://"))
+        {
+            self.log(format_args!("ignored non-web url from OS: {target}"));
+            return;
+        }
+        self.log(format_args!("open url from OS: {target}"));
+        let reuse_blank = self.tabs.len() == 1
+            && self
+                .active_tab()
+                .map(|tab| tab.url == "about:blank")
+                .unwrap_or(false);
+        if reuse_blank {
+            self.load_in_active(&target);
+        } else {
+            self.new_tab(Some(target));
+        }
+    }
+
+    /// Switch to the next (`step` = 1) or previous (`step` = -1) tab.
+    fn cycle_tab(&mut self, step: i32) {
+        let Some(current) = self.active_index() else {
+            return;
+        };
+        let Some(next) = cycle_tab_index(current, self.tabs.len(), step) else {
+            return;
+        };
+        let id = self.tabs[next].id;
+        self.activate(id);
+    }
+
+    /// Select a tab by its 1-based shortcut number (9 = last tab).
+    fn select_tab_by_number(&mut self, number: usize) {
+        let Some(index) = tab_index_for_number(number, self.tabs.len()) else {
+            return;
+        };
+        let id = self.tabs[index].id;
+        self.activate(id);
     }
 
     fn go_home(&mut self) {
@@ -1412,10 +1523,22 @@ impl App {
         self.find_open = true;
         self.find_query.clear();
         self.find_status.clear();
+        self.set_page_find_flag(true);
         self.relayout_current();
         self.push_state();
         self.focus_chrome_find();
         self.log(format_args!("find bar opened"));
+    }
+
+    /// Tell the active page whether its find bar is open, so Escape in the
+    /// page closes the bar without swallowing Escape presses for the site.
+    fn set_page_find_flag(&self, open: bool) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        if let Some(webview) = &self.tabs[index].webview {
+            let _ = webview.evaluate_script(&format!("window.__rondoneFindOpen = {open}"));
+        }
     }
 
     /// Close the find bar. The caller decides where focus goes next; the
@@ -1427,6 +1550,7 @@ impl App {
         self.find_open = false;
         self.find_query.clear();
         self.find_status.clear();
+        self.set_page_find_flag(false);
         self.relayout_current();
         self.push_state();
         self.log(format_args!("find bar closed"));
@@ -1459,7 +1583,7 @@ impl App {
         self.find_seq += 1;
         let seq = self.find_seq;
         let script = format!(
-            "(function(){{try{{return window.__rondoneFind ? window.__rondoneFind({query_json}, {backwards}) : null;}}catch(_){{return null;}}}})()"
+            "(function(){{ window.__rondoneFindOpen = true; try{{return window.__rondoneFind ? window.__rondoneFind({query_json}, {backwards}) : null;}}catch(_){{return null;}}}})()"
         );
         let proxy = self.proxy.clone();
         let _ = webview.evaluate_script_with_callback(&script, move |value| {
@@ -1942,6 +2066,13 @@ impl App {
             "home" => self.go_home(),
             "new_tab" => self.new_tab(None),
             "new_private_tab" => self.new_private_tab(),
+            "next_tab" => self.cycle_tab(1),
+            "prev_tab" => self.cycle_tab(-1),
+            "select_tab_index" => {
+                if let Ok(number) = message.value.trim().parse::<usize>() {
+                    self.select_tab_by_number(number);
+                }
+            }
             "close_tab" => {
                 let id = message
                     .value
@@ -2064,6 +2195,13 @@ impl App {
                 }
             }
             "new_private_tab" => self.new_private_tab(),
+            "next_tab" => self.cycle_tab(1),
+            "prev_tab" => self.cycle_tab(-1),
+            "select_tab_index" => {
+                if let Ok(number) = message.value.trim().parse::<usize>() {
+                    self.select_tab_by_number(number);
+                }
+            }
             "toggle_fullscreen" => self.toggle_fullscreen(),
             "toggle_bookmark" => self.toggle_bookmark(),
             "stop" => self.stop_active(),
@@ -2075,6 +2213,10 @@ impl App {
             "zoom_reset" => self.zoom_by(0),
             "print" => self.print_active(),
             "find_open" => self.open_find(),
+            "find_close" => {
+                self.close_find();
+                self.focus_content();
+            }
             "open_history" => self.open_overlay(OverlayKind::History),
             _ => {}
         }
@@ -2504,6 +2646,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::FindResult { seq, value } => self.apply_find_result(seq, &value),
+            #[cfg(target_os = "macos")]
+            UserEvent::OpenUrl(url) => self.open_url_from_os(url),
             UserEvent::SmokeTimeout => {
                 let outcome = self.smoke.as_mut().and_then(|smoke| smoke.on_timeout());
                 if let Some(result) = outcome {
@@ -2593,6 +2737,26 @@ mod tests {
         );
         assert_eq!(find_status_from_result("null"), "");
         assert_eq!(find_status_from_result("garbage"), "");
+    }
+
+    #[test]
+    fn cycle_tab_wraps_around() {
+        assert_eq!(cycle_tab_index(0, 3, 1), Some(1));
+        assert_eq!(cycle_tab_index(2, 3, 1), Some(0));
+        assert_eq!(cycle_tab_index(0, 3, -1), Some(2));
+        assert_eq!(cycle_tab_index(1, 1, 1), None);
+        assert_eq!(cycle_tab_index(5, 3, 1), None);
+    }
+
+    #[test]
+    fn tab_numbers_follow_shortcut_rules() {
+        assert_eq!(tab_index_for_number(1, 4), Some(0));
+        assert_eq!(tab_index_for_number(4, 4), Some(3));
+        assert_eq!(tab_index_for_number(5, 4), None);
+        assert_eq!(tab_index_for_number(9, 4), Some(3));
+        assert_eq!(tab_index_for_number(9, 1), Some(0));
+        assert_eq!(tab_index_for_number(0, 4), None);
+        assert_eq!(tab_index_for_number(1, 0), None);
     }
 
     #[test]

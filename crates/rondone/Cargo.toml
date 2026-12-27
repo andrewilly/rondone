@@ -10,6 +10,23 @@ rust-version.workspace = true
 name = "rondone"
 path = "src/main.rs"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+# default features off: AppKit/Foundation pull in every binding otherwise.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSApplication",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSAppleEventDescriptor",
+  "NSAppleEventManager",
+  "NSArray",
+  "NSString",
+  "NSURL",
+  "objc2-core-services",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 x11-dl = "2"

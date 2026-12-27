@@ -53,6 +53,19 @@
     cursor: default;
   }
   #close { height: 30px; padding: 0 12px; }
+  #filter {
+    width: 100%;
+    height: 32px;
+    margin-bottom: 10px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    outline: none;
+  }
+  #filter:focus { border-color: var(--accent); }
   .list { display: flex; flex-direction: column; }
   .item {
     display: flex;
@@ -92,6 +105,8 @@
       <h1>Bookmarks</h1>
       <button id="close">Close</button>
     </header>
+    <input id="filter" type="search" placeholder="Search bookmarks" aria-label="Search bookmarks"
+           autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="list" id="list"></div>
     <p class="empty" id="empty" hidden>No bookmarks yet. Open a page and press Ctrl+D (&#8984;D on macOS) to add it.</p>
   </section>
@@ -103,14 +118,30 @@
   var list = document.getElementById('list');
   var empty = document.getElementById('empty');
   var close = document.getElementById('close');
+  var filter = document.getElementById('filter');
+  var current = [];
+  var EMPTY_TEXT = 'No bookmarks yet. Open a page and press Ctrl+D (\u2318D on macOS) to add it.';
 
   function send(message) {
     try { window.ipc.postMessage(JSON.stringify(message)); } catch (_) {}
   }
 
+  function matches(bookmark, query) {
+    if (!query) return true;
+    var text = ((bookmark.title || '') + ' ' + (bookmark.url || '')).toLowerCase();
+    return text.indexOf(query) !== -1;
+  }
+
   function render(items) {
+    current = Array.isArray(items) ? items : [];
+    renderFiltered();
+  }
+
+  function renderFiltered() {
+    var query = filter.value.trim().toLowerCase();
+    var items = current.filter(function (bookmark) { return matches(bookmark, query); });
     list.textContent = '';
-    items = items || [];
+    empty.textContent = current.length ? 'No matches.' : EMPTY_TEXT;
     empty.hidden = items.length > 0;
     items.forEach(function (bookmark) {
       var row = document.createElement('div');
@@ -147,6 +178,7 @@
 
   window.__rondoneBookmarks = { load: render };
 
+  filter.addEventListener('input', renderFiltered);
   close.addEventListener('click', function () { send({ action: 'bookmarks_close' }); });
   window.addEventListener('keydown', function (event) {
     if (event.key === 'Escape') { send({ action: 'bookmarks_close' }); }

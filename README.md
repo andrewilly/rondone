@@ -36,18 +36,18 @@ with no bundled engine to download, patch or update. See
 
 | Area | What you get |
 |---|---|
-| **Tabs** | Tab strip with new / select / close; per-tab history navigation; `target="_blank"` and `window.open` open a new tab; reopen closed tab (`Cmd/Ctrl+Shift+T`); private tabs (`Cmd/Ctrl+Shift+N`) |
+| **Tabs** | Tab strip with new / select / close; per-tab history navigation; `Ctrl+Tab` / `Ctrl+Shift+Tab` and `Cmd/Ctrl+1…8` / `Cmd/Ctrl+9` switching; middle-click closes a tab; `target="_blank"` and `window.open` open a new tab; reopen closed tab (`Cmd/Ctrl+Shift+T`); private tabs (`Cmd/Ctrl+Shift+N`) |
 | **Memory Saver** | Background tabs idle for 10 minutes drop their webview and reload when selected again (toggle in Settings, on by default) |
-| **Navigation** | Address bar with URL, host name, `localhost` and search-query resolution, inline autocomplete from history and bookmarks; Back / Forward / Reload / Home / Stop; 5 search engines |
-| **Tools** | Find in page with match count (`Cmd/Ctrl+F`), page zoom (`Cmd/Ctrl` + `+`/`-`/`0`), print (`Cmd/Ctrl+P`), back/forward swipe gestures |
+| **Navigation** | Address bar with URL, host name, `localhost` and search-query resolution, inline autocomplete from history and bookmarks; `Cmd/Ctrl+click` and middle-click on links open a new tab; Back / Forward / Reload / Home / Stop; 5 search engines |
+| **Tools** | Find in page with match count (`Cmd/Ctrl+F`, `Esc` closes it from the page too), page zoom (`Cmd/Ctrl` + `+`/`-`/`0`), print (`Cmd/Ctrl+P`), back/forward swipe gestures |
 | **Session** | Open tabs and window geometry (size, position, maximized) restored on the next launch; restored tabs create no webview until first activation |
 | **History** | Every `http`/`https` visit is recorded; history panel (`Cmd/Ctrl+Y` / `Ctrl+H`) opens, removes single entries or clears everything |
 | **Bookmarks** | Star toggle in the toolbar (`Cmd/Ctrl+D`) and a bookmarks panel to open or remove entries |
 | **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with "Open" and "Open folder" actions |
 | **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, forms are filled automatically (most recent account, or the account matching a typed username), and a saved-logins panel fills or removes entries |
 | **Hardening** | Every page permission request is denied (camera, microphone, geolocation, notifications, clipboard read); non-web schemes are blocked and `mailto:` / `tel:` / `sms:` links are handed to the OS; private tabs never touch history, the vault, the closed-tab stack or the session file |
-| **Desktop integration** | Window icon and geometry restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`, declares `http`/`https` URL schemes and HTML document types so Rondone is listed in the macOS *Default web browser* picker and in Finder *Open With*; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
-| **Panels** | Settings (search engine, home page, Memory Saver, clear history / site data), bookmarks, history, downloads and saved-logins panels share one lazily-created overlay webview |
+| **Desktop integration** | Window icon and geometry restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`, declares `http`/`https` URL schemes and HTML document types, and handles the Apple Events macOS uses to hand over links clicked in other apps and *Open With* documents; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
+| **Panels** | Settings (search engine, home page, Memory Saver, clear history / site data), bookmarks, history (both with a search box), downloads and saved-logins panels share one lazily-created overlay webview |
 | **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
 | **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
 
@@ -57,10 +57,10 @@ with no bundled engine to download, patch or update. See
 
 | Metric | Value |
 |---|---|
-| Release binary, macOS x86_64 (LTO + strip) | 1.04 MB (1,085 KB) |
-| Intel-only `.app` bundle | 1.2 MB (zip: 596 KB) |
+| Release binary, macOS x86_64 (LTO + strip) | 1.05 MB (1,098 KB) |
+| Intel-only `.app` bundle | 1.2 MB (zip: 603 KB) |
 | Universal `.app` bundle (x86_64 + arm64) | `lipo` of both slices, built by CI |
-| Unit tests | 119 (76 core + 43 shell) |
+| Unit tests | 121 (76 core + 45 shell) |
 | Clean build from scratch (4 cores) | ~3 minutes |
 
 ### Compared with Safari and Firefox
@@ -145,10 +145,10 @@ links. Copy `Rondone.app` to `/Applications` and pick it under
 yet, launch it once or run
 `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Rondone.app`).
 
-> Link clicks from other apps are delivered to macOS browsers as Apple Events,
-> which Rondone does not handle yet: selecting it as the default browser
-> currently opens the start page instead of the clicked link. Pass the URL on
-> the command line (`rondone https://…`) for now.
+Links clicked in other apps arrive as `kAEGetURL` Apple Events and Finder
+*Open With* documents as `application:openURLs:`; Rondone opens them in the
+active blank tab or in a new tab. Only `http`, `https` and `file` URLs are
+accepted from the operating system.
 
 ### CI artifacts
 
@@ -178,9 +178,13 @@ of uploading a cache every run).
 | `Cmd/Ctrl + T` | New tab |
 | `Cmd/Ctrl + Shift + T` | Reopen the last closed tab |
 | `Cmd/Ctrl + Shift + N` | New private tab |
+| `Ctrl + Tab` / `Ctrl + Shift + Tab` | Next / previous tab |
+| `Cmd/Ctrl + 1…8` / `Cmd/Ctrl + 9` | Select tab N / the last tab |
+| `Cmd/Ctrl + click` or middle-click a link | Open the link in a new tab |
+| Middle-click a tab | Close that tab |
 | `Cmd/Ctrl + W` | Close the active tab (closes the window on the last tab) |
 | `Cmd/Ctrl + D` | Bookmark / unbookmark the current page |
-| `Cmd/Ctrl + F` | Find in page (`Enter` / `Shift+Enter` next / previous, `Esc` closes) |
+| `Cmd/Ctrl + F` | Find in page (`Enter` / `Shift+Enter` next / previous, `Esc` closes it from the page too) |
 | `Cmd/Ctrl + P` | Print the current page |
 | `Cmd/Ctrl + +` / `-` / `0` | Zoom in / out / reset |
 | `Cmd/Ctrl + Y` (macOS) / `Ctrl + H` | History panel |
@@ -309,6 +313,7 @@ crates/
   rondone/            Desktop shell
     app.rs              winit event loop, tabs, chrome, panels, IPC, Memory Saver
     navigation.rs       navigation policy: allowed schemes, OS hand-off, new-window rule
+    apple_events.rs     macOS: kAEGetURL links and application:openURLs: documents
     smoke.rs            pure state machine driving the --smoke run
     chrome.html         tab strip + toolbar + find bar (72 px, 104 px with find bar)
     settings.html       settings panel (engine, home, Memory Saver, privacy actions)
@@ -402,7 +407,8 @@ on the Windows runner in CI.
   integration), so anyone who can read your user profile can decrypt the vault
 - No master password and no credential sync
 - No import of history/bookmarks from other browsers
-- Bookmarks and history panels open/remove/clear entries but have no search box
+- Bookmarks and history panels filter by title/URL; history covers the most
+  recent 500 entries in the panel
 - Downloads panel has no progress indicator (the engine does not report bytes
   through `wry`) and covers the current session only; downloads from a private
   tab still appear in that in-memory list
@@ -410,9 +416,6 @@ on the Windows runner in CI.
   commit within 15 s; it is not a full error page with diagnostics
 - macOS bundles are ad-hoc signed, not notarized; Windows binaries embed the
   `.exe` icon and version metadata in the CI build
-- Default browser on macOS: the bundle is selectable, but incoming link URLs
-  (Apple Event `kAEGetURL`) and Finder "Open With" document events are not
-  handled yet, so the app opens its start page instead of the requested URL
 - Linux: only X11/XWayland is supported (wry child webviews); a desktop entry is
   provided in `packaging/rondone.desktop` but no AppImage is built yet
 - The Apple Silicon slice of the universal bundle is cross-compiled on Intel
