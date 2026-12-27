@@ -46,7 +46,7 @@ with no bundled engine to download, patch or update. See
 | **Downloads** | Automatic save to `~/Downloads` with sanitised, collision-free file names; session download list with "Open" and "Open folder" actions |
 | **Credentials** | Encrypted password vault (AES-256-GCM): a toolbar prompt offers to save logins, forms are filled automatically (most recent account, or the account matching a typed username), and a saved-logins panel fills or removes entries |
 | **Hardening** | Every page permission request is denied (camera, microphone, geolocation, notifications, clipboard read); non-web schemes are blocked and `mailto:` / `tel:` / `sms:` links are handed to the OS; private tabs never touch history, the vault, the closed-tab stack or the session file |
-| **Desktop integration** | Window icon and geometry restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
+| **Desktop integration** | Window icon and geometry restored on launch; the Windows `.exe` embeds the app icon and version metadata; the macOS bundle ships `AppIcon.icns`, declares `http`/`https` URL schemes and HTML document types so Rondone is listed in the macOS *Default web browser* picker and in Finder *Open With*; on macOS the page user agent mirrors the installed Safari so sites that sniff the browser (e.g. Gmail) keep working |
 | **Panels** | Settings (search engine, home page, Memory Saver, clear history / site data), bookmarks, history, downloads and saved-logins panels share one lazily-created overlay webview |
 | **Look & feel** | Minimal, theme-aware chrome that follows the system light/dark setting and DPI scaling |
 | **Data** | JSON files written atomically (temp file + rename); settings, history, bookmarks, session and window geometry persist across restarts |
@@ -134,6 +134,21 @@ RONDONE_ARCHS="arm64"  ./scripts/package-macos.sh       # Apple Silicon only
 The script builds the release binary, generates the app icon from
 `scripts/make-icon.py`, creates `dist/Rondone.app` with an ad-hoc signature and
 packs `dist/rondone-<version>-macos-<arch>.zip`.
+
+### Default browser on macOS
+
+The bundle's `Info.plist` declares `http` and `https` in `CFBundleURLTypes`
+(`LSHandlerRank = Default`) and the `public.html` / `public.xhtml` document
+types, so LaunchServices lists Rondone among the browsers that can open web
+links. Copy `Rondone.app` to `/Applications` and pick it under
+**System Settings → Desktop & Dock → Default web browser** (if it is not listed
+yet, launch it once or run
+`/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Rondone.app`).
+
+> Link clicks from other apps are delivered to macOS browsers as Apple Events,
+> which Rondone does not handle yet: selecting it as the default browser
+> currently opens the start page instead of the clicked link. Pass the URL on
+> the command line (`rondone https://…`) for now.
 
 ### CI artifacts
 
@@ -395,6 +410,9 @@ on the Windows runner in CI.
   commit within 15 s; it is not a full error page with diagnostics
 - macOS bundles are ad-hoc signed, not notarized; Windows binaries embed the
   `.exe` icon and version metadata in the CI build
+- Default browser on macOS: the bundle is selectable, but incoming link URLs
+  (Apple Event `kAEGetURL`) and Finder "Open With" document events are not
+  handled yet, so the app opens its start page instead of the requested URL
 - Linux: only X11/XWayland is supported (wry child webviews); a desktop entry is
   provided in `packaging/rondone.desktop` but no AppImage is built yet
 - The Apple Silicon slice of the universal bundle is cross-compiled on Intel

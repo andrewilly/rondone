@@ -4,6 +4,15 @@ All notable changes to Rondone are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- macOS bundle: `Info.plist` now declares `http` / `https` URL schemes
+  (`CFBundleURLTypes`) and the `public.html` / `public.xhtml` document types
+  (`CFBundleDocumentTypes`) plus `LSApplicationCategoryType`, so Rondone is
+  listed in the *Default web browser* picker and in Finder *Open With*.
+
 ## [0.8.0] - 2026-12-26
 
 ### Added
